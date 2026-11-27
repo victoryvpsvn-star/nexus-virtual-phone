@@ -75,6 +75,9 @@
 #define CLI_CMD_MAX      2048    /* joined adb command / text length    */
 #define CLI_NOTE_BUF     8192    /* macro recording note file buffer    */
 #define CLI_IMG_MAX      64      /* images listed at once               */
+#define CLI_MAX_ID       2147483647L /* ids are ints; a long > INT_MAX
+                                          * truncated via (int)v and hit the
+                                          * WRONG instance (4294967297 -> 1) */
 
 /* ------------------------------------------------------------------ */
 /* Vietnamese one-line hints (UTF-8). Printed under every error.       */
@@ -395,7 +398,20 @@ static int fail_engine(int id, const char *what, const char *vi)
         nx_strlcpy(why, inf.last_error, sizeof(why));
     if (why[0])
         return fail_detail(what, why, vi);
-    return fail_detail(what, "engine gave no detail (run 'nexus doctor' to check the environment)", vi);
+    {
+        /* The engine only surfaces last_error while the instance has a
+         * pid, but it ALWAYS writes the reason to the per-instance
+         * event log - point the user there instead of a dead end. */
+        char fb[192];
+        if (id > 0)
+            snprintf(fb, sizeof(fb),
+                     "engine gave no detail (the reason is in 'nexus events %d'; "
+                     "also try 'nexus doctor' to check the environment)", id);
+        else
+            snprintf(fb, sizeof(fb),
+                     "engine gave no detail (run 'nexus doctor' to check the environment)");
+        return fail_detail(what, fb, vi);
+    }
 }
 
 /* Fetch instance info or report "not found". Returns 0 ok / 1 reported. */
@@ -473,6 +489,7 @@ static const HelpRow HELP_IMAGE[] = {
 static const HelpRow HELP_DIAG[] = {
     { "events <id> [N|--tail N]", "Show the last N event-log lines (default 20)" },
     { "keepalive <id>",           "Inject one keep-alive input now (manual test)" },
+    { "watch",                    "Run as treo daemon: supervise instances until Ctrl+C" },
 };
 
 static const HelpRow HELP_OPTS[] = {
@@ -713,27 +730,36 @@ static void recording_note_remove(int id)
 static int cmd_doctor(int nargs, char **args)
 {
     char report[CLI_DOCTOR_BUF];
+    int mask;
 
     (void)args;
     if (nargs > 0)
         return usage_err("nexus doctor takes no arguments", VI_USAGE);
 
     report[0] = '\0';
-    if (nexus_doctor(report, (int)sizeof(report)) != 0) {
-        /* still show whatever the engine wrote, then fail honestly */
-        size_t n = strlen(report);
-        while (n > 0 && (report[n - 1] == '\n' || report[n - 1] == '\r' || report[n - 1] == ' '))
-            report[--n] = '\0';
-        if (n > 0) printf("%s\n\n", report);
-        return fail_err("doctor found problems with the environment (see report above)", VI_DOCTOR);
-    }
+    /*
+     * Engine returns a bitmask: bit0 qemu, bit1 qemu-img, bit2 adb,
+     * bit3 accel. Only qemu + qemu-img are REQUIRED to run instances
+     * (adb is optional input control, accel falls back to TCG).
+     */
+    mask = nexus_doctor(report, (int)sizeof(report));
     {
         size_t n = strlen(report);
         while (n > 0 && (report[n - 1] == '\n' || report[n - 1] == '\r' || report[n - 1] == ' '))
             report[--n] = '\0';
-        if (n > 0) printf("%s\n", report);
-        else printf("(doctor produced an empty report)\n");
+        if (n > 0) printf("%s\n\n", report);
     }
+    if ((mask & 0x3) != 0x3) {
+        return fail_err("doctor: QEMU and/or qemu-img missing - install "
+                        "QEMU, ensure both are on PATH or set "
+                        "NEXUS_TOOLS_DIR", VI_DOCTOR);
+    }
+    if ((mask & 0x4) == 0)
+        fprintf(stderr, "note: adb not found - input/APK commands will "
+                "not work until platform-tools is installed\n");
+    if ((mask & 0x8) == 0)
+        fprintf(stderr, "note: hardware acceleration not detected - "
+                "instances will run on TCG (slower)\n");
     return CLI_EXIT_OK;
 }
 
@@ -1050,7 +1076,7 @@ static int cmd_info(int nargs, char **args)
             return usage_err(en, VI_USAGE);
         }
         if (pos == 0) {
-            if (!parse_long_arg(a, &v) || v < 1)
+            if (!parse_long_arg(a, &v) || v < 1 || v > CLI_MAX_ID)
                 return usage_err("nexus info: <id> must be a positive integer", VI_NUMBER);
             id = (int)v; pos++;
         } else {
@@ -1147,7 +1173,7 @@ static int scan_id_only(const char *cmdusage, const char *flagname,
             return 1;
         }
         if (pos == 0) {
-            if (!parse_long_arg(a, &v) || v < 1) {
+            if (!parse_long_arg(a, &v) || v < 1 || v > CLI_MAX_ID) {
                 char en[200];
                 snprintf(en, sizeof(en), "%s: <id> must be a positive integer", cmdusage);
                 *rc = usage_err(en, VI_NUMBER);
@@ -1254,7 +1280,7 @@ static int cmd_delete(int nargs, char **args)
         }
         if (id != -1)
             return usage_err("nexus delete: too many arguments (usage: nexus delete <id> [-y])", VI_USAGE);
-        if (!parse_long_arg(a, &v) || v < 1)
+        if (!parse_long_arg(a, &v) || v < 1 || v > CLI_MAX_ID)
             return usage_err("nexus delete: <id> must be a positive integer", VI_NUMBER);
         id = (int)v;
     }
@@ -1312,7 +1338,7 @@ static int cmd_clone(int nargs, char **args)
             return usage_err(en, VI_USAGE);
         }
         if (i == 0) {
-            if (!parse_long_arg(a, &v) || v < 1)
+            if (!parse_long_arg(a, &v) || v < 1 || v > CLI_MAX_ID)
                 return usage_err("nexus clone: <id> must be a positive integer", VI_NUMBER);
             src = (int)v;
         } else if (name == NULL) {
@@ -1366,7 +1392,7 @@ static int cmd_treo(int nargs, char **args)
             return usage_err(en, VI_USAGE);
         }
         if (i == 0) {
-            if (!parse_long_arg(a, &v) || v < 1)
+            if (!parse_long_arg(a, &v) || v < 1 || v > CLI_MAX_ID)
                 return usage_err("nexus treo: <id> must be a positive integer", VI_NUMBER);
             id = (int)v;
         } else if (!have_on) {
@@ -1436,7 +1462,9 @@ static int cmd_batch(int nargs, char **args)
         long delay = 3000;
         int rc;
         for (int i = 1; i < nargs; i++) {
-            if (strcmp(args[i], "--delay") == 0 && i + 1 < nargs) {
+            if (strcmp(args[i], "--delay") == 0) {
+                if (i + 1 >= nargs)
+                    return usage_err("nexus batch start: --delay expects a value (milliseconds)", VI_MISSING);
                 if (!parse_long_arg(args[++i], &delay) || delay < 0 || delay > 600000)
                     return usage_err("nexus batch start: --delay expects milliseconds (0-600000)", VI_RANGE);
             } else if (strncmp(args[i], "--delay=", 8) == 0) {
@@ -1505,7 +1533,7 @@ static int cmd_screenshot(int nargs, char **args)
             return usage_err(en, VI_USAGE);
         }
         if (id == -1) {
-            if (!parse_long_arg(a, &v) || v < 1)
+            if (!parse_long_arg(a, &v) || v < 1 || v > CLI_MAX_ID)
                 return usage_err("nexus screenshot: <id> must be a positive integer", VI_NUMBER);
             id = (int)v;
         } else if (out == NULL) {
@@ -1521,18 +1549,29 @@ static int cmd_screenshot(int nargs, char **args)
         return CLI_EXIT_ERROR;
 
     if (out == NULL) {
-        /* default: <cwd>/nexus_screenshot_<id>_<timestamp>.png */
-        int k = 0;
+        /* default: <cwd>/nexus_screenshot_<id>_<timestamp>.png
+         * The timestamp has second resolution, so rapid captures inside
+         * the same second would all write the SAME file and silently
+         * overwrite each other - bump a _2/_3/... suffix when the name
+         * is already taken (only for the generated default name; a
+         * user-supplied path is the user's explicit choice). */
+        int k = 0, seq = 1;
         nx_time_now_str(ts, sizeof(ts));
         for (const char *p = ts; *p && k < 15; p++)
             if (isdigit((unsigned char)*p)) stamp[k++] = *p;
         stamp[k] = '\0';
-        snprintf(fname, sizeof(fname), "nexus_screenshot_%d_%s.png", id, stamp);
         cwd = CLI_GETCWD(dirbuf, (int)sizeof(dirbuf));
-        if (cwd && dirbuf[0])
-            nx_path_join(path, sizeof(path), dirbuf, fname);
-        else
-            nx_strlcpy(path, fname, sizeof(path));
+        do {
+            if (seq == 1)
+                snprintf(fname, sizeof(fname), "nexus_screenshot_%d_%s.png", id, stamp);
+            else
+                snprintf(fname, sizeof(fname), "nexus_screenshot_%d_%s_%d.png", id, stamp, seq);
+            if (cwd && dirbuf[0])
+                nx_path_join(path, sizeof(path), dirbuf, fname);
+            else
+                nx_strlcpy(path, fname, sizeof(path));
+            seq++;
+        } while (nx_file_exists(path) && seq < 100);
         out = path;
     }
 
@@ -1572,7 +1611,7 @@ static int cmd_adb(int nargs, char **args)
     if (nargs < 2)
         return usage_err("usage: nexus adb <id> <args...>  (e.g. nexus adb 1 shell getprop)", VI_MISSING);
 
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus adb: <id> must be a positive integer", VI_NUMBER);
 
     if (join_args(cmd, sizeof(cmd), 1, nargs, args) < 0)
@@ -1604,7 +1643,7 @@ static int cmd_install(int nargs, char **args)
 
     if (nargs != 2)
         return usage_err("usage: nexus install <id> <apk>", VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus install: <id> must be a positive integer", VI_NUMBER);
     apk = args[1];
 
@@ -1631,7 +1670,7 @@ static int cmd_uninstall(int nargs, char **args)
 
     if (nargs != 2)
         return usage_err("usage: nexus uninstall <id> <package>", VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus uninstall: <id> must be a positive integer", VI_NUMBER);
     pkg = args[1];
 
@@ -1652,7 +1691,7 @@ static int cmd_tap(int nargs, char **args)
 
     if (nargs != 3)
         return usage_err("usage: nexus tap <id> <x> <y>", VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus tap: <id> must be a positive integer", VI_NUMBER);
     if (!parse_long_arg(args[1], &x) || x < 0 || x > 100000)
         return usage_err("nexus tap: <x> must be a coordinate 0-100000", VI_NUMBER);
@@ -1676,7 +1715,7 @@ static int cmd_swipe(int nargs, char **args)
 
     if (nargs != 5 && nargs != 6)
         return usage_err("usage: nexus swipe <id> <x1> <y1> <x2> <y2> [dur_ms]", VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus swipe: <id> must be a positive integer", VI_NUMBER);
     if (!parse_long_arg(args[1], &x1) || x1 < 0 || x1 > 100000 ||
         !parse_long_arg(args[2], &y1) || y1 < 0 || y1 > 100000 ||
@@ -1704,7 +1743,7 @@ static int cmd_key(int nargs, char **args)
 
     if (nargs != 2)
         return usage_err("usage: nexus key <id> <keycode>", VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus key: <id> must be a positive integer", VI_NUMBER);
     if (!parse_long_arg(args[1], &key) || key < 0 || key > 9999)
         return usage_err("nexus key: <keycode> must be 0-9999 (e.g. 4 = BACK, 3 = HOME)", VI_NUMBER);
@@ -1728,7 +1767,7 @@ static int cmd_text(int nargs, char **args)
 
     if (nargs < 2)
         return usage_err("usage: nexus text <id> <text>  (quote text containing spaces)", VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus text: <id> must be a positive integer", VI_NUMBER);
 
     tlen = join_args(text, sizeof(text), 1, nargs, args);
@@ -1755,7 +1794,7 @@ static int cmd_location(int nargs, char **args)
 
     if (nargs != 3)
         return usage_err("usage: nexus location <id> <lat> <lng>", VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus location: <id> must be a positive integer", VI_NUMBER);
     if (!parse_double_arg(args[1], &lat) || lat < -90.0 || lat > 90.0)
         return usage_err("nexus location: <lat> must be a number -90..90", VI_NUMBER);
@@ -1790,7 +1829,7 @@ static int cmd_macro(int nargs, char **args)
 
         if (nargs < 2 || nargs > 3)
             return usage_err("usage: nexus macro record <id> [name]", VI_MISSING);
-        if (!parse_long_arg(args[1], &id) || id < 1)
+        if (!parse_long_arg(args[1], &id) || id < 1 || id > CLI_MAX_ID)
             return usage_err("nexus macro record: <id> must be a positive integer", VI_NUMBER);
         if (nargs == 3) {
             name = args[2];
@@ -1832,7 +1871,7 @@ static int cmd_macro(int nargs, char **args)
 
         if (nargs == 3) {
             /* nexus macro stop <id> <name>  (GUI / README form) */
-            if (!parse_long_arg(args[1], &id) || id < 1)
+            if (!parse_long_arg(args[1], &id) || id < 1 || id > CLI_MAX_ID)
                 return usage_err("nexus macro stop: <id> must be a positive integer", VI_NUMBER);
             name = args[2];
         } else if (nargs == 2) {
@@ -1871,7 +1910,7 @@ static int cmd_macro(int nargs, char **args)
 
         if (nargs < 3)
             return usage_err("usage: nexus macro play <id> <name> [N | --repeat N]", VI_MISSING);
-        if (!parse_long_arg(args[1], &id) || id < 1)
+        if (!parse_long_arg(args[1], &id) || id < 1 || id > CLI_MAX_ID)
             return usage_err("nexus macro play: <id> must be a positive integer", VI_NUMBER);
         name = args[2];
 
@@ -1918,7 +1957,7 @@ static int cmd_install_boot(int nargs, char **args)
     if (nargs != 1)
         return usage_err("usage: nexus install-boot <id>  (same as: nexus image install-boot <id>)",
                          VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus install-boot: <id> must be a positive integer", VI_NUMBER);
 
     if (require_info((int)id, &inf) != 0)
@@ -2040,7 +2079,7 @@ static int cmd_events(int nargs, char **args)
 
     if (nargs < 1)
         return usage_err("usage: nexus events <id> [N]  (or: nexus events <id> --tail N)", VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus events: <id> must be a positive integer", VI_NUMBER);
 
     for (int i = 1; i < nargs; i++) {
@@ -2085,6 +2124,13 @@ static int cmd_watch(int nargs, char **args)
            "running).\n\n");
     fflush(stdout);
 
+    /* Infinite supervision loop. Default SIGINT simply terminates the
+     * process, so the nexus_shutdown() call in cli_main() is never
+     * reached from here - and that is intentional and safe: QEMU
+     * children are detached at start (nx_proc_close defused the job
+     * kill-on-close limit), so they survive the manager's death and are
+     * re-adopted on the next run; the watchdog thread dies with the
+     * process. No state is lost that nexus_init() does not rebuild. */
     for (;;) {
 #ifdef _WIN32
         Sleep(2000);
@@ -2103,7 +2149,7 @@ static int cmd_keepalive(int nargs, char **args)
 
     if (nargs != 1)
         return usage_err("usage: nexus keepalive <id>", VI_MISSING);
-    if (!parse_long_arg(args[0], &id) || id < 1)
+    if (!parse_long_arg(args[0], &id) || id < 1 || id > CLI_MAX_ID)
         return usage_err("nexus keepalive: <id> must be a positive integer", VI_NUMBER);
 
     if (require_info((int)id, &inf) != 0)

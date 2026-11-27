@@ -32,6 +32,11 @@
  * Writes rotate the previous file to instances.json.bak and then go through
  * nx_write_file_atomic (tmp + rename), so the store is never torn.
  *
+ * Loads repair hand-edited damage in memory (duplicate/out-of-range ids,
+ * colliding ports) and, when anything had to change, immediately persist
+ * the repaired store, so a damaged instances.json self-heals on the next
+ * manager start.
+ *
  * Copyright (c) 2026 Nexus Android Team - MIT License
  */
 
@@ -418,16 +423,102 @@ static int jp_document(const char *json, size_t len, NxStore *st)
     return 0;
 }
 
-/* Repair invariants after a (possibly hand-edited) parse. */
-static void store_repair(NxStore *st)
+/* Repair invariants after a (possibly hand-edited) parse.  Returns true
+ * when anything had to be changed (the caller then re-persists the
+ * store so the repaired state survives the next load).
+ *
+ * Ids:   must be unique, >= 1 and leave headroom below INT_MAX so that
+ *        minting fresh ids (here and in nexus_create_instance) can
+ *        never overflow.  The first of every duplicate keeps its id;
+ *        later duplicates and out-of-range ids are re-ided; items that
+ *        cannot be re-ided (id space exhausted) are dropped.
+ * Ports: no two fields (across or within instances) may claim the same
+ *        port - two QEMUs told to bind the same port is a real conflict
+ *        (second start fails / adb crosses instances).  First
+ *        occurrence wins; later ones are re-allocated from their
+ *        canonical range via the probe-aware allocator.
+ * Out-of-range but non-colliding ports are left alone: the QEMU
+ * launcher validates them and fails loudly (harmless-ish by design). */
+static bool store_repair(NxStore *st)
 {
-    if (st->count < 0) st->count = 0;
-    if (st->count > NEXUS_MAX_INSTANCES) st->count = NEXUS_MAX_INSTANCES;
-    int max_id = 0;
+    bool changed = false;
+    if (st->count < 0) { st->count = 0; changed = true; }
+    if (st->count > NEXUS_MAX_INSTANCES) {
+        st->count = NEXUS_MAX_INSTANCES;
+        changed = true;
+    }
+
+    const int id_ceiling = INT_MAX - NEXUS_MAX_INSTANCES;
+
+    /* --- ids ------------------------------------------------------- */
+    int max_id = 0;                       /* highest sane id in the file */
+    for (int i = 0; i < st->count; i++)
+        if (st->items[i].id > max_id && st->items[i].id <= id_ceiling)
+            max_id = st->items[i].id;
+
+    int cursor = st->next_id;             /* next fresh id to mint      */
+    if (cursor < 1 || cursor <= max_id)   /* covers max_id == INT_MAX    */
+        cursor = max_id + 1;              /* max_id <= ceiling: no UB   */
+    if (cursor < 1) cursor = 1;           /* empty store                */
+
+    for (int i = 0; i < st->count; i++) {
+        int id = st->items[i].id;
+        bool bad = (id < 1 || id > id_ceiling);
+        for (int j = 0; j < i && !bad; j++)
+            bad = (st->items[j].id == id);         /* earlier duplicate */
+        if (!bad) continue;
+        if (cursor > id_ceiling) {
+            /* cannot mint a fresh unique id: drop the redundant item */
+            memmove(&st->items[i], &st->items[i + 1],
+                    (size_t)(st->count - i - 1) * sizeof st->items[0]);
+            st->count--;
+            i--;
+        } else {
+            st->items[i].id = cursor++;
+        }
+        changed = true;
+    }
+
+    max_id = 0;
     for (int i = 0; i < st->count; i++)
         if (st->items[i].id > max_id) max_id = st->items[i].id;
-    if (st->next_id < 1) st->next_id = 1;
-    if (st->next_id <= max_id) st->next_id = max_id + 1;
+    if (st->next_id < 1 || st->next_id > id_ceiling ||
+        st->next_id <= max_id) {
+        st->next_id = (max_id < id_ceiling) ? max_id + 1 : id_ceiling;
+        changed = true;
+    }
+
+    /* --- ports ------------------------------------------------------ */
+    static const int pbase[3] = {
+        NEXUS_ADB_PORT_BASE, NEXUS_VNC_PORT_BASE, NEXUS_QMP_PORT_BASE
+    };
+    static const int pmax[3] = {
+        NEXUS_ADB_PORT_MAX, NEXUS_VNC_PORT_MAX, NEXUS_QMP_PORT_MAX
+    };
+    for (int i = 0; i < st->count; i++) {
+        NxStoredInstance *it = &st->items[i];
+        int *field[3] = { &it->adb_port, &it->vnc_port, &it->qmp_port };
+        for (int f = 0; f < 3; f++) {
+            int port = *field[f];
+            bool dup = false;
+            for (int j = 0; j < i && !dup; j++)      /* earlier items */
+                dup = (port == st->items[j].adb_port ||
+                       port == st->items[j].vnc_port  ||
+                       port == st->items[j].qmp_port);
+            for (int g = 0; g < f && !dup; g++)      /* own earlier fields */
+                dup = (port == *field[g]);
+            if (!dup) continue;
+            int np = nx_store_alloc_port(st, pbase[f], pmax[f]);
+            if (np >= 1) {
+                *field[f] = np;
+                changed = true;
+            }
+            /* range exhausted: keep the duplicate - the conflicting
+             * start fails loudly on bind instead of silently losing
+             * the configured port. */
+        }
+    }
+    return changed;
 }
 
 /* ================================================================== */
@@ -573,7 +664,8 @@ int nx_store_load(NxStore *st)
     long n = nx_read_file(path, buf, STORE_READ_MAX);
     if (n > 0 && jp_document(buf, (size_t)n, st) == 0) {
         free(buf);
-        store_repair(st);
+        if (store_repair(st))               /* hand-edited damage fixed */
+            (void)nx_store_save(st);        /* persist; failure is non-fatal */
         return 0;
     }
 
@@ -581,7 +673,8 @@ int nx_store_load(NxStore *st)
     n = nx_read_file(bak, buf, STORE_READ_MAX);
     if (n > 0 && jp_document(buf, (size_t)n, st) == 0) {
         free(buf);
-        store_repair(st);
+        if (store_repair(st))
+            (void)nx_store_save(st);
         return 0;
     }
 
@@ -592,6 +685,33 @@ int nx_store_load(NxStore *st)
     return 0;
 }
 
+/* Rotate the current main file into .bak.  Normal-sized files are copied
+ * through memory and nx_write_file_atomic (tmp + rename) so a failure
+ * mid-rotation (e.g. disk full) can never leave a TORN .bak behind - the
+ * previous .bak survives untouched.  Files larger than the read budget
+ * (never produced by us) fall back to a plain full copy. */
+static void rotate_bak(const char *path, const char *bak)
+{
+    if (!nx_file_exists(path)) return;
+
+    char *buf = (char *)malloc(STORE_READ_MAX);
+    if (buf) {
+        long n = nx_read_file(path, buf, STORE_READ_MAX);
+        if (n > 0 && (size_t)n + 1 < STORE_READ_MAX) {
+            /* normal size: rotate atomically.  On failure (disk full,
+             * unwritable dir) keep the previous .bak rather than risk a
+             * torn one - skipping rotation is always safe. */
+            (void)nx_write_file_atomic(bak, buf, (size_t)n);
+            free(buf);
+            return;
+        }
+        free(buf);
+        /* n == STORE_READ_MAX - 1 -> the file may be bigger than the
+         * read budget (nx_read_file silently caps at buf_len - 1). */
+    }
+    (void)nx_copy_file(path, bak);          /* oversized: best-effort copy */
+}
+
 int nx_store_save(const NxStore *st)
 {
     if (!st) return -1;
@@ -600,10 +720,10 @@ int nx_store_save(const NxStore *st)
     if (store_paths(path, sizeof path, bak, sizeof bak) != 0)
         return -1;                              /* data dir not initialized */
 
-    /* Rotate: current main file becomes the .bak (raw copy, best effort -
-     * on failure we keep the previous .bak rather than aborting the save). */
-    if (nx_file_exists(path))
-        (void)nx_copy_file(path, bak);
+    /* Rotate: current main file becomes the .bak (a COPY, never a move,
+     * and done BEFORE the atomic write so a failed write leaves both the
+     * old main and the old .bak intact). */
+    rotate_bak(path, bak);
 
     size_t len = 0;
     char *json = store_emit(st, &len);
@@ -638,7 +758,15 @@ static bool port_taken_by_store(const NxStore *st, int port)
     return false;
 }
 
-/* Probe: if we can bind 127.0.0.1:port right now, it is free. */
+/* Probe: if we can bind 127.0.0.1:port right now, it is free.
+ *
+ * Deliberately NO SO_REUSEADDR on the probe socket: a port sitting in
+ * TIME_WAIT must be reported BUSY, because QEMU later has to bind the
+ * port without knowing how we probed it - a false "busy" only makes
+ * the allocator skip a candidate, while a false "free" would hand out
+ * a port whose bind can fail at start time.  IPv4 loopback is
+ * intentional: every Nexus service (VNC/QMP/ADB hostfwd) is
+ * 127.0.0.1-only by design. */
 static bool port_bindable(int port)
 {
     bool ok = false;
@@ -679,8 +807,12 @@ int nx_store_alloc_port(const NxStore *st, int base, int max)
 
     /* ADB convention: in the 5555..5759 window odd ports are console ports
      * of the even pairs (5554/5555, 5556/5557 ...), so only hand out even
-     * candidates (step 2). Everywhere else scan every port. */
+     * candidates (step 2).  Snap an odd base up to the next even port so
+     * the "even only" contract holds for every caller of this range.
+     * Everywhere else scan every port. */
     int step = (base >= 5555 && base < 5760) ? 2 : 1;
+    if (step == 2 && (base & 1) != 0)
+        base++;
 
     for (int p = base; p <= max; p += step) {
         if (port_taken_by_store(st, p)) continue;
@@ -798,11 +930,24 @@ void nx_store_lock_release(void)
 #endif
     if (!held) return;                          /* safe no-op when not held */
 
-    /* Remove the lock file so a stale file never misleads anyone. */
+#ifdef _WIN32
+    /* Windows: the informational pid file can be removed - the named
+     * mutex (not the file) is the interlock and only one manager can
+     * hold it at a time, so there is no unlock/unlink race here. */
     const char *dir = nx_util_data_dir_raw();
     if (dir && dir[0]) {
         char path[NEXUS_MAX_PATH];
         nx_path_join(path, sizeof path, dir, LOCK_FILE_NAME);
         (void)nx_delete_file(path);
     }
+#else
+    /* POSIX: deliberately KEEP the lock file.  Unlinking after unlock
+     * is the classic multi-manager race: manager B acquires the same
+     * inode right after our LOCK_UN, we then unlink it, manager C
+     * creates a brand-new file and acquires that -> two concurrent
+     * managers both "holding the lock" while writing instances.json.
+     * A leftover file is harmless because flock is taken on the open
+     * file description, not on the file name: an unheld lock file
+     * blocks nobody. */
+#endif
 }

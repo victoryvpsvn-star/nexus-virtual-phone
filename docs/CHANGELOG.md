@@ -17,11 +17,17 @@ claim and replaces the project with a real, testable manager for Android-on-QEMU
   provisioned by `qemu-img`, and one-time Android-x86 ISO installation via
   `nexus image install-boot`.
 - QMP (QEMU Machine Protocol) control channel per instance for pause/resume, graceful powerdown
-  and PNG screenshots (`nexus screenshot` works on headless instances).
+  and PNG screenshots (`nexus screenshot` works on headless instances; PNG output requires
+  QEMU >= 7.1, older QEMU only supports PPM screendumps).
 - Treo stability suite ("AFK mode"): background watchdog thread supervising every running
   instance, crash auto-restart with exponential backoff (30 s → 2 h) and per-instance restart
   caps, anti-idle keep-alive input injection (interval 10–3600 s, default 60 s), and daily
   scheduled restart at a configurable low-traffic hour (`daily_restart_hour`, -1 disables).
+- `nexus watch`: treo daemon mode — keeps a manager process alive so the watchdog keeps
+  supervising (crash auto-restart, keep-alive, daily restart) until Ctrl+C; exiting `watch`
+  leaves the instances running (they are re-adopted on the next manager run). Long unattended
+  sessions should run `watch` in a terminal, because supervision only lives as long as a
+  manager process does.
 - Multi-instance support up to 64 managed instances with stable persisted IDs and staggered batch
   start/stop (`nexus batch start|stop`) to avoid I/O storms.
 - Persistent instance store: `instances.json` with atomic writes (tmp + rename) and rotating
@@ -74,6 +80,17 @@ claim and replaces the project with a real, testable manager for Android-on-QEMU
   with a rotating backup.
 - Crash-loop behavior: restarting no longer hammers the system — exponential backoff (30 s → 2 h)
   spaces out restart attempts and a configurable cap can stop them entirely.
+- Watchdog daily restart is DST-safe: the schedule is keyed on the local calendar date, and an
+  instance already (re)started during the restart hour is exempt, so a daylight-saving jump can
+  no longer re-trigger or skip the scheduled restart.
+- Manager restart recovery: QEMU processes still running after a manager exit or crash are
+  re-adopted via their pidfiles instead of being misdetected or double-started.
+- Hand-edited or damaged `instances.json` files self-heal on load: duplicate/out-of-range ids are
+  re-minted and port collisions (across or within instances) are re-allocated from the canonical
+  ADB/VNC/QMP ranges; the repaired store is persisted on the next write.
+- No more manager deaths from SIGPIPE when QEMU or ADB exits first: QMP sends use
+  MSG_NOSIGNAL / SO_NOSIGPIPE, and the ADB spawner resets SIGPIPE to the default disposition
+  before exec on POSIX.
 
 ### Security
 
@@ -93,8 +110,11 @@ claim and replaces the project with a real, testable manager for Android-on-QEMU
 - v1 instances are **not migrated**: the old `~/.soul-android` / `%LOCALAPPDATA%\SoulAndroid`
   data is ignored. Re-create instances in v2 (a fresh Android-x86 install per instance is
   required anyway).
-- The old Electron UI is gone; the Windows GUI is now a native Win32 application and Linux gets
-  a console GUI (`nexus-gui`).
+- The old v1 Electron UI is no longer the product: the release binaries are native C only —
+  a Win32 GUI on Windows (`NexusAndroid.exe`) and a console GUI on Linux (`nexus-gui`). A fresh,
+  optional Electron dashboard (`source/ui/electron`) drives the exact same `nexus` CLI for users
+  who want a desktop shell; it is a separate component and not part of the portable release
+  archives.
 
 ## [1.0.0] — 2024 (Soul Android Emulator, superseded)
 

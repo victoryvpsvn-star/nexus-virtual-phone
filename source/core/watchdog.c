@@ -18,6 +18,10 @@
  *                       info.last_keep_alive is display-only for the UI.
  *   (c) daily restart - one scheduled restart per local day at the
  *                       configured hour (low-traffic maintenance).
+ *                       Instances started DURING that hour are exempt
+ *                       (already fresh), so a start or crash-restart at
+ *                       04:xx with daily_restart_hour=4 never causes an
+ *                       immediate second restart.
  *
  * Metrics (cpu/ram/uptime) are deliberately NOT sampled here: the ENGINE's
  * own perf loop refreshes NexusInstanceInfo on its own cadence.  The
@@ -41,18 +45,31 @@
  *    The one exception is the crash-restart path: because ops->restart()
  *    re-enters notify_started() synchronously, the backoff gate and crash
  *    counter are re-armed DIRECTLY in the registry right after the callback
- *    returns (on top of whatever baseline the notify just established),
- *    and mirrored into the snapshot so neither commit path can regress
- *    them.
+ *    returns (on top of whatever baseline the notify just established) and
+ *    the entry's seq is bumped, so the later snapshot commit takes the
+ *    restricted path and cannot regress them.  The crash time is published
+ *    to the registry BEFORE the callback so notify_started()'s stable-run
+ *    rule can see how long the dead run actually lasted.
+ *  - Daily restart: an instance that was STARTED during the configured
+ *    restart hour (manual start, adoption, or a crash-path restart) is
+ *    already fresh - the day is marked serviced without restarting.
  *  - Stop: atomic g_stop flag, noticed within one 50 ms sleep slice;
  *    join budget 3 s (WaitForSingleObject on Windows; poll + join and
- *    detach as last resort if an engine callback hangs).
+ *    detach as last resort if an engine callback hangs).  A detached
+ *    survivor is RETIRED by a generation counter: nx_watchdog_start()
+ *    bumps g_generation, and any thread from an older generation exits
+ *    as soon as it notices - a stale stop()/start() cycle can never
+ *    leave two supervisor threads running.
  *  - The registry intentionally survives start/stop cycles so the engine
  *    may notify before the thread exists or while it is being restarted.
  *
  * Crash backoff (gate for the NEXT restart attempt after crash #n):
  *    #1 -> 30 s, #2 -> 60 s, #3 -> 2 m, #4 -> 4 m, #5 -> 8 m,
  *    #6 -> 16 m, #7 -> 32 m, #8+ -> 64 m, hard cap 2 h.
+ *    The gate is armed from the END of the restart callback (the engine
+ *    start sequence may take seconds), so a slow start cannot eat the
+ *    window.  The 2 h cap is a safety net: the 64 m plateau (shift 7)
+ *    keeps the table below it by construction.
  *  restarts_observed resets in nx_watchdog_notify_started() when the
  *  previous stop was manual or the run had been stable for > 1 h before
  *  the crash (stable runs earn a fresh baseline).
@@ -140,6 +157,13 @@ static NxWatchdogOps g_ops;                  /* copy, set by _start(); the
 static _Atomic bool g_stop;                  /* set by nx_watchdog_stop()   */
 static _Atomic bool g_thread_done;           /* POSIX join handshake        */
 static _Atomic int  g_tick_ms = WD_DEFAULT_TICK_MS;
+static _Atomic uint64_t g_generation;        /* bumped by every start(): a
+                                              * thread abandoned by a timed-
+                                              * out stop() must retire as
+                                              * soon as a newer generation
+                                              * starts (g_stop resets to
+                                              * false, so the flag alone
+                                              * cannot retire it) */
 
 static bool g_running;                       /* guarded by g_lock           */
 #ifdef _WIN32
@@ -192,7 +216,16 @@ static void wd_log(const NxWatchdogOps *ops, int id, NexusLogLevel lvl,
  * POSIX:   kill(pid, 0); EPERM means "exists but not ours" -> alive.
  * Note: a zombie child still answers kill(pid,0) with 0 - the ENGINE
  * (which owns the QEMU child processes) reaps them via its process
- * manager, after which the pid reads dead.  Windows has no zombies. */
+ * manager, after which the pid reads dead.  Windows has no zombies.
+ *
+ * KNOWN LIMITATION (pid reuse): if QEMU dies and an unrelated process
+ * immediately recycles its pid, kill(pid,0) succeeds and this check
+ * reports "alive" - the crash goes unnoticed until the recycled pid
+ * exits.  Rare in practice (pid space is large and wraps slowly), but
+ * real.  Closing it here would require start-time validation
+ * (/proc/<pid>/stat field 22) or a QMP probe, both of which would couple
+ * this module to engine/OS internals it deliberately avoids; the
+ * engine's own QMP health path is the backstop for that window. */
 static bool alive_by_pid(uint64_t pid)
 {
     if (pid == 0)
@@ -216,12 +249,17 @@ static bool alive_by_pid(uint64_t pid)
 #endif
 }
 
-/* Local-day key (year*1000 + day-of-year) for daily-restart dedup.
- * DST-safe: falls within the same local day at most once. 0/-1 = error. */
-static int wd_today_key(void)
+/* Local-day key (year*1000 + day-of-year) AND local hour for an
+ * arbitrary wall time.  DST-safe: tm_yday belongs to the local calendar
+ * date, which never changes mid-day (a DST jump moves the hour, not the
+ * date), so a day yields exactly one key however often the clock jumps.
+ * Returns -1 on localtime failure; key 0 means "never" (fresh entry).
+ * Callers that need day AND hour must take both from this ONE call -
+ * two separate time reads can straddle midnight and mix hour=23 with
+ * the next day's key, marking the wrong day as serviced. */
+static int wd_day_key_hour(time_t t, int *hour_out)
 {
-    time_t     t = time(NULL);
-    struct tm  tmv;
+    struct tm tmv;
 #ifdef _WIN32
     if (localtime_s(&tmv, &t) != 0)
         return -1;
@@ -229,6 +267,8 @@ static int wd_today_key(void)
     if (localtime_r(&t, &tmv) == NULL)
         return -1;
 #endif
+    if (hour_out != NULL)
+        *hour_out = tmv.tm_hour;
     return (tmv.tm_year + 1900) * 1000 + tmv.tm_yday;
 }
 
@@ -353,17 +393,49 @@ static bool wd_supervise(const NxWatchdogOps *ops, NxWdEntry *e)
              * ordering is what makes the table work across quick
              * crashloops while still honouring stable-run resets. */
             uint64_t   backoff = wd_backoff_ms(e->restarts_observed);
-            int        rc      = ops->restart(e->id);
+            int        rc;
             NxWdEntry *cur;
+
+            /* Publish WHEN this run died before the callback:
+             * notify_started()'s stable-run rule (>1 h uptime earns a
+             * fresh baseline) reads the REGISTRY, but crashed_at so far
+             * only exists in our snapshot - the registry copy was zeroed
+             * by the PREVIOUS notify.  Without this pre-write the rule
+             * can never fire when the gate is already open at detection
+             * time, i.e. exactly after a long stable run.  If the engine
+             * restart fails without notifying, the value written equals
+             * the snapshot's, so the later commit is a no-op. */
+            wd_lock();
+            cur = wd_find_locked(e->id);
+            if (cur != NULL)
+                cur->crashed_at = e->crashed_at;
+            wd_unlock();
+
+            rc = ops->restart(e->id);
 
             wd_lock();
             cur = wd_find_locked(e->id);
             if (cur != NULL) {
                 backoff = wd_backoff_ms(cur->restarts_observed);
-                cur->next_restart_ok_ms = now + backoff;
+                /* Arm from the END of the (possibly multi-second) restart
+                 * callback: arming from the supervise-entry `now` would
+                 * let a slow start eat the whole window and re-restart
+                 * with no effective backoff at all. */
+                cur->next_restart_ok_ms = nx_time_ms() + backoff;
                 cur->restarts_observed++;
-                /* Mirror into the snapshot so the commit in wd_pass()
-                 * cannot regress these two fields (both commit paths). */
+                cur->quiet_logged = false;   /* next window logs once */
+                if (rc != 0)
+                    cur->crash_reported = true;  /* no notify ran: keep
+                                                  * the dead state through
+                                                  * the restricted commit
+                                                  * below (retry path) */
+                /* Mark the entry as externally modified: the snapshot
+                 * commit in wd_pass() must take the restricted path so a
+                 * stale snapshot (e.g. from a thread abandoned by a
+                 * timed-out stop()) can never regress the freshly armed
+                 * gate/counter. */
+                cur->seq++;
+                /* Mirror into the snapshot for the log line below. */
                 e->next_restart_ok_ms = cur->next_restart_ok_ms;
                 e->restarts_observed  = cur->restarts_observed;
             }
@@ -437,19 +509,39 @@ static bool wd_supervise(const NxWatchdogOps *ops, NxWdEntry *e)
     /* -------- (c) daily scheduled restart --------------------------- */
     /* One restart per local day at the configured hour.  Only for
      * healthy instances: a crashed one is owned by path (a), which also
-     * satisfies "not already restarted this hour".  Not gated on
+     * satisfies "not already restarted this hour" - the crash path's
+     * notify_started() lands inside the restart hour and the exemption
+     * below then marks the day as serviced.  Not gated on
      * auto_restart/treo_mode - the hour is explicit user intent. */
     if (!restarted && !e->crash_reported &&
         info.config.daily_restart_hour >= 0 && ops->restart != NULL) {
-        int hour = nx_time_local_hour();
-        if (hour == info.config.daily_restart_hour) {
-            int day = wd_today_key();
-            if (day > 0 && e->last_daily_key != day) {
+        /* Sample day AND hour from ONE localtime call: separate reads
+         * (nx_time_local_hour() + today-key) can straddle midnight and
+         * stamp the NEXT day as serviced, silently suppressing that
+         * day's scheduled restart. */
+        int hour = -1;
+        int day  = wd_day_key_hour(time(NULL), &hour);
+        if (day > 0 && hour == info.config.daily_restart_hour) {
+            if (e->last_daily_key != day) {
+                /* A start/restart that happened DURING the restart hour
+                 * (manual start, adoption, or the crash path above)
+                 * already produced a fresh process this hour: mark the
+                 * day serviced and skip - restarting a seconds-old
+                 * instance is churn, not maintenance. */
+                int st_hour = -1;
+                int st_day  = (e->started_at > 0)
+                              ? wd_day_key_hour(e->started_at, &st_hour)
+                              : -1;
                 /* Mark BEFORE the call so a failing restart is not
                  * retried every tick for the whole hour. */
                 e->last_daily_key  = day;
                 e->last_daily_hour = hour;
-                if (ops->restart(e->id) == 0) {
+
+                if (st_day == day && st_hour == hour) {
+                    wd_log(ops, e->id, NEXUS_LOG_DEBUG,
+                           "watchdog: daily restart skipped "
+                           "(instance started during hour)");
+                } else if (ops->restart(e->id) == 0) {
                     nx_snfmt(msg, (int)sizeof msg,
                              "watchdog: scheduled daily restart (hour %d)",
                              hour);
@@ -470,7 +562,7 @@ static bool wd_supervise(const NxWatchdogOps *ops, NxWdEntry *e)
 /* Tick: snapshot -> supervise (unlocked) -> commit                    */
 /* ------------------------------------------------------------------ */
 
-static void wd_pass(const NxWatchdogOps *ops)
+static void wd_pass(const NxWatchdogOps *ops, uint64_t gen)
 {
     int i;
 
@@ -478,8 +570,9 @@ static void wd_pass(const NxWatchdogOps *ops)
         NxWdEntry snap;
         bool      drop;
 
-        if (atomic_load(&g_stop))
-            return;                          /* responsive stop */
+        if (atomic_load(&g_stop) ||
+            atomic_load(&g_generation) != gen)
+            return;                          /* responsive stop / retired */
 
         wd_lock();
         if (!g_reg[i].in_use) {
@@ -527,28 +620,42 @@ static void *wd_thread(void *arg)
 #endif
 {
     uint64_t     next_tick = nx_time_ms();   /* first pass immediately */
+    /* Generation arrives via the create ARGUMENT, never via an atomic
+     * load at entry: a thread that gets scheduled late (e.g. created
+     * right before a 3 s stop() timeout expires, then a new start()
+     * bumps the counter) would otherwise adopt the NEWER generation and
+     * keep running as a duplicate supervisor alongside the real one. */
+    uint64_t     my_gen = (uint64_t)(uintptr_t)arg;
     NxWatchdogOps ops;
-
-    (void)arg;
     ops = g_ops;                             /* private snapshot: safe even
                                                 * if a later start() (after an
                                                 * abandoned 3s-timeout stop)
                                                 * rewrites g_ops underneath */
-    while (!atomic_load(&g_stop)) {
+    while (!atomic_load(&g_stop) &&
+           atomic_load(&g_generation) == my_gen) {
         int      tick = atomic_load(&g_tick_ms);
         uint64_t now  = nx_time_ms();
 
         if (tick < WD_MIN_TICK_MS)
             tick = WD_MIN_TICK_MS;
         if (now >= next_tick) {
-            wd_pass(&ops);
+            wd_pass(&ops, my_gen);
             /* Schedule from the END of the pass: never spin hot, even
              * when a slow pass overshoots the tick. */
             next_tick = nx_time_ms() + (uint64_t)tick;
         }
         wd_sleep_ms(WD_SLICE_MS);            /* small slices: stop stays responsive */
     }
-    atomic_store(&g_thread_done, true);
+    /* Raise the join-handshake flag ONLY while still the current
+     * generation, and check that under g_lock so the check-and-set can
+     * never interleave with a concurrent nx_watchdog_start()'s
+     * reset+bump: an abandoned thread raising the flag would make a
+     * later stop() pthread_join() a thread that is still alive - an
+     * unbounded join that defeats the 3 s budget. */
+    wd_lock();
+    if (atomic_load(&g_generation) == my_gen)
+        atomic_store(&g_thread_done, true);
+    wd_unlock();
 #ifdef _WIN32
     return 0;
 #else
@@ -562,6 +669,7 @@ static void *wd_thread(void *arg)
 
 int nx_watchdog_start(const NxWatchdogOps *ops)
 {
+    uint64_t gen;
 #ifdef _WIN32
     HANDLE t;
 #else
@@ -580,16 +688,23 @@ int nx_watchdog_start(const NxWatchdogOps *ops)
 
     atomic_store(&g_stop, false);
     atomic_store(&g_thread_done, false);
+    /* Retire any thread abandoned by a timed-out stop(): g_stop just
+     * reset to false, so the flag alone would let it keep ticking as a
+     * duplicate supervisor.  Old generations see the mismatch in their
+     * loop (and per-entry in wd_pass) and exit after the current pass.
+     * The new value is handed to the thread as its create argument so
+     * even a never-scheduled stale thread wakes up with the OLD gen. */
+    gen = atomic_fetch_add(&g_generation, 1) + 1;
 
 #ifdef _WIN32
-    t = CreateThread(NULL, 0, wd_thread, NULL, 0, NULL);
+    t = CreateThread(NULL, 0, wd_thread, (LPVOID)(uintptr_t)gen, 0, NULL);
     if (t == NULL) {
         wd_unlock();
         return -1;
     }
     g_thread = t;
 #else
-    if (pthread_create(&t, NULL, wd_thread, NULL) != 0) {
+    if (pthread_create(&t, NULL, wd_thread, (void *)(uintptr_t)gen) != 0) {
         wd_unlock();
         return -1;
     }

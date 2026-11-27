@@ -30,6 +30,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -58,6 +59,8 @@ typedef struct {
     uint64_t pid;                   /* QEMU pid (0 = not running)        */
     NxProcess proc;                 /* valid only between spawn & detach */
     bool     proc_handle_live;
+    NxProcess sample_proc;          /* cached attach handle for metrics  */
+    bool     sample_live;           /* sample_proc valid (pid must match)*/
     time_t   started_at;
     time_t   last_keep_alive;
     char     last_error[NEXUS_MAX_ERR];
@@ -136,6 +139,8 @@ static void rt_release(NxRuntime *rt)
 {
     if (rt->proc_handle_live)
         nx_proc_close(&rt->proc);
+    if (rt->sample_live)
+        nx_proc_close(&rt->sample_proc);
     rt->id = 0;
 }
 
@@ -214,15 +219,38 @@ static void fill_info(const NxStoredInstance *st, NxRuntime *rt,
     out->qmp_port = st->qmp_port;
 
     if (rt && rt->pid > 0) {
-        /* Sample metrics through a temporary attach-by-pid view. */
-        NxProcess tmp;
-        memset(&tmp, 0, sizeof(tmp));
-        tmp.pid = rt->pid;
+        /* Sample metrics through a REAL process handle.  Windows needs
+         * h_process for GetProcessTimes - a bare pid view returns -1
+         * there (metrics stuck at 0).  While we still own the spawn
+         * handle use it; after the post-start detach, sample through a
+         * cached attached handle.  The cache matters: nx_proc_close()
+         * also wipes the pid-keyed CPU baseline, so attach+sample+close
+         * on every call would freeze cpu_usage at 0. */
         double cpu = 0.0;
         uint64_t ram = 0;
-        if (nx_proc_cpu_ram(&tmp, &cpu, &ram) == 0) {
+        bool ok = false;
+        if (rt->proc_handle_live && rt->proc.pid == rt->pid) {
+            ok = nx_proc_cpu_ram(&rt->proc, &cpu, &ram) == 0;
+        } else {
+            if (!rt->sample_live || rt->sample_proc.pid != rt->pid) {
+                if (rt->sample_live) {
+                    nx_proc_close(&rt->sample_proc);
+                    rt->sample_live = false;
+                }
+                if (nx_proc_attach(rt->pid, &rt->sample_proc) == 0)
+                    rt->sample_live = true;
+            }
+            if (rt->sample_live) {
+                ok = nx_proc_cpu_ram(&rt->sample_proc, &cpu, &ram) == 0;
+                if (!ok) {                       /* process gone */
+                    nx_proc_close(&rt->sample_proc);
+                    rt->sample_live = false;
+                }
+            }
+        }
+        if (ok) {
             rt->cpu_usage = cpu;
-            rt->ram_usage_mb = ram >> 20;
+            rt->ram_usage_mb = ram;
         }
         out->state = rt->state;
         out->pid = rt->pid;
@@ -237,8 +265,19 @@ static void fill_info(const NxStoredInstance *st, NxRuntime *rt,
         nx_strlcpy(out->last_error, rt->last_error,
                    sizeof(out->last_error));
     } else {
-        out->state = NEXUS_STATE_STOPPED;
-        out->restart_count = st->restart_count;
+        /* Not running: still surface the recorded state and reason so a
+         * FAILED start (state ERROR, pid 0) is not silently reported as
+         * a clean STOPPED with no last_error - the CLI explains engine
+         * failures through info.last_error.  With pid == 0 only STOPPED
+         * / STARTING / ERROR are observable (stop clears pid and sets
+         * STOPPED atomically under g_lock). */
+        out->state = rt ? rt->state : NEXUS_STATE_STOPPED;
+        out->restart_count = rt ? rt->restart_count : st->restart_count;
+        if (rt) {
+            out->last_keep_alive = rt->last_keep_alive;
+            nx_strlcpy(out->last_error, rt->last_error,
+                       sizeof(out->last_error));
+        }
     }
 }
 
@@ -250,22 +289,24 @@ static void maybe_trim_all(void)
         return;
     g_last_trim_ms = now;
 
+    /* Whole scan under g_lock: the store/runtime reads below would
+     * otherwise race a concurrent create/delete from another thread
+     * (GUI timer + button).  nx_proc_trim_memory is non-blocking (it
+     * opens its own temporary handle on Windows; no-op on Linux). */
+    LOCK();
     for (int i = 0; i < NEXUS_MAX_INSTANCES; i++) {
         NxRuntime *rt = &g_runtime[i];
         if (rt->id == 0 || rt->pid == 0)
             continue;
-        LOCK();
-        int id = rt->id;
-        uint64_t pid = rt->pid;
-        UNLOCK();
-        NxStoredInstance *st = nx_store_find(&g_store, id);
+        NxStoredInstance *st = nx_store_find(&g_store, rt->id);
         if (st && (st->config.treo_mode || st->config.low_priority)) {
             NxProcess h;
             memset(&h, 0, sizeof(h));
-            h.pid = pid;
-            nx_proc_trim_memory(&h); /* attach-free on Linux no-op */
+            h.pid = rt->pid;
+            nx_proc_trim_memory(&h); /* opens its own handle if needed */
         }
     }
+    UNLOCK();
 }
 
 /* Recursive directory delete (guarded: only under data/instances). */
@@ -401,15 +442,21 @@ static void sanitize_config(NexusInstanceConfig *c)
 static int fail_start(NxRuntime *rt, int id, const char *msg)
 {
     LOCK();
-    rt = rt ? rt : rt_find(id);
+    /* The caller's rt pointer may be stale: provisioning/spawn happen
+     * unlocked and a concurrent delete can release (and even re-use) the
+     * slot meanwhile - validate before writing. */
+    if (!rt || rt->id != id)
+        rt = rt_find(id);
     if (rt) {
         nx_strlcpy(rt->last_error, msg, sizeof(rt->last_error));
         rt->state = NEXUS_STATE_ERROR;
     }
     UNLOCK();
-    engine_event_log(id, NEXUS_LOG_ERROR, msg);
+    if (rt)
+        engine_event_log(id, NEXUS_LOG_ERROR, msg);
     engine_log(NEXUS_LOG_ERROR, "start instance %d failed: %s", id, msg);
-    notify_state(id, NEXUS_STATE_ERROR);
+    if (rt)
+        notify_state(id, NEXUS_STATE_ERROR);
     return -1;
 }
 
@@ -502,6 +549,9 @@ NEXUS_API void nexus_shutdown(void)
         if (g_runtime[i].id != 0) {
             if (g_runtime[i].proc_handle_live)
                 nx_proc_close(&g_runtime[i].proc);
+            if (g_runtime[i].sample_live)
+                nx_proc_close(&g_runtime[i].sample_proc); /* attach handle:
+                                            closing never kills */
             g_runtime[i].id = 0;
         }
     }
@@ -539,6 +589,13 @@ NEXUS_API int nexus_create_instance(const NexusInstanceConfig *cfg)
         UNLOCK();
         engine_log(NEXUS_LOG_ERROR, "instance limit reached (%d)",
                    NEXUS_MAX_INSTANCES);
+        return -1;
+    }
+    /* id space guard (load already repairs next_id, this covers a store
+     * mutated behind our back / id exhaustion through create). */
+    if (g_store.next_id < 1 || g_store.next_id > INT_MAX - NEXUS_MAX_INSTANCES) {
+        UNLOCK();
+        engine_log(NEXUS_LOG_ERROR, "instance id space exhausted");
         return -1;
     }
 
@@ -592,7 +649,6 @@ NEXUS_API int nexus_delete_instance(int id)
     char base[NEXUS_MAX_PATH], ids[16], target[NEXUS_MAX_PATH];
     nx_snfmt(ids, sizeof(ids), "%d", id);
     nx_path_join3(base, sizeof(base), nx_util_data_dir_raw(), "instances", ids);
-    nx_path_join(target, sizeof(target), target, base); /* no-op copy */
     nx_strlcpy(target, base, sizeof(target));
 
     char inst_root[NEXUS_MAX_PATH];
@@ -609,8 +665,26 @@ NEXUS_API int nexus_delete_instance(int id)
         nx_store_save(&g_store);
     }
     NxRuntime *rt = rt_find(id);
-    if (rt) rt_release(rt);
+    uint64_t zombie_pid = 0;
+    if (rt) {
+        /* A watchdog auto-restart can (re)spawn QEMU while we were in the
+         * unlocked stop window above.  rt_release only closes handles
+         * (job kill defused), so capture the pid and terminate the orphan
+         * after unlocking - otherwise a deleted instance leaves a zombie
+         * QEMU running on a deleted disk. */
+        zombie_pid = rt->pid;
+        rt_release(rt);
+    }
     UNLOCK();
+
+    if (zombie_pid != 0) {
+        NxProcess h;
+        memset(&h, 0, sizeof(h));
+        if (nx_proc_attach(zombie_pid, &h) == 0) {
+            nx_proc_terminate(&h, 3000);
+            nx_proc_close(&h);
+        }
+    }
 
     if (strncmp(target, inst_root, strlen(inst_root)) == 0)
         delete_tree(target);
@@ -633,6 +707,17 @@ NEXUS_API int nexus_start_instance(int id)
         if (!rt) { UNLOCK(); return -1; }
     }
     if (rt->pid > 0) { UNLOCK(); return 0; }  /* already running */
+    if (rt->state == NEXUS_STATE_STARTING) {
+        /* Another thread is mid-start for this instance (pid is published
+         * only after spawn): a second concurrent spawn would leak a QEMU
+         * whose handle is overwritten and never closed. */
+        nx_strlcpy(rt->last_error, "start already in progress",
+                   sizeof(rt->last_error));
+        UNLOCK();
+        engine_log(NEXUS_LOG_WARN,
+                   "instance %d: start already in progress", id);
+        return -1;
+    }
 
     NexusInstanceConfig cfg = st->config;
     int adb_port = st->adb_port, vnc_port = st->vnc_port,
@@ -689,6 +774,25 @@ NEXUS_API int nexus_start_instance(int id)
             "qemu-system-x86_64 is reachable (PATH or NEXUS_TOOLS_DIR).");
 
     LOCK();
+    /* Re-find: provisioning above runs unlocked for seconds and a
+     * concurrent delete can release (and re-use) the runtime slot - the
+     * rt captured earlier must not be trusted. */
+    rt = rt_find(id);
+    if (!rt) {
+        UNLOCK();
+        /* Instance deleted during start: kill the QEMU we just spawned
+         * (its store entry and disk are gone) instead of orphaning it. */
+        NxProcess h;
+        memset(&h, 0, sizeof(h));
+        if (nx_proc_attach(proc.pid, &h) == 0) {
+            nx_proc_terminate(&h, 3000);
+            nx_proc_close(&h);
+        }
+        engine_log(NEXUS_LOG_ERROR,
+                   "start instance %d aborted: instance deleted during start",
+                   id);
+        return -1;
+    }
     rt->proc = proc;
     rt->proc_handle_live = true;
     rt->pid = proc.pid;
@@ -709,17 +813,39 @@ NEXUS_API int nexus_start_instance(int id)
             break;
         }
         LOCK();
-        bool alive = rt->proc_handle_live && nx_proc_alive(&rt->proc) == 1;
+        rt = rt_find(id);
+        bool alive = rt != NULL && rt->proc_handle_live &&
+                     nx_proc_alive(&rt->proc) == 1;
         UNLOCK();
+        if (!rt) {
+            /* Deleted mid-start: terminate the orphan QEMU by pid. */
+            NxProcess h;
+            memset(&h, 0, sizeof(h));
+            if (nx_proc_attach(proc.pid, &h) == 0) {
+                nx_proc_terminate(&h, 3000);
+                nx_proc_close(&h);
+            }
+            engine_log(NEXUS_LOG_ERROR,
+                       "start instance %d aborted: instance deleted during start",
+                       id);
+            return -1;
+        }
         if (!alive) {
             LOCK();
-            if (rt->proc_handle_live) {
-                nx_proc_close(&rt->proc);
-                rt->proc_handle_live = false;
+            NxRuntime *rt2 = rt_find(id);
+            if (rt2) {
+                if (rt2->proc_handle_live) {
+                    nx_proc_close(&rt2->proc);
+                    rt2->proc_handle_live = false;
+                }
+                rt2->pid = 0;
+                if (rt2->sample_live) {
+                    nx_proc_close(&rt2->sample_proc);
+                    rt2->sample_live = false;
+                }
             }
-            rt->pid = 0;
             UNLOCK();
-            return fail_start(rt, id,
+            return fail_start(NULL, id,
                 "QEMU exited during startup - check instances/<id>/logs/"
                 "serial.log and run 'nexus doctor'");
         }
@@ -736,11 +862,14 @@ NEXUS_API int nexus_start_instance(int id)
      * manager exits or crashes; the next manager run re-adopts it.
      */
     LOCK();
-    if (rt->proc_handle_live) {
-        nx_proc_close(&rt->proc);
-        rt->proc_handle_live = false;
+    NxRuntime *rt3 = rt_find(id);
+    if (rt3) {
+        if (rt3->proc_handle_live) {
+            nx_proc_close(&rt3->proc);
+            rt3->proc_handle_live = false;
+        }
+        rt3->state = NEXUS_STATE_RUNNING;
     }
-    rt->state = NEXUS_STATE_RUNNING;
     UNLOCK();
     notify_state(id, NEXUS_STATE_RUNNING);
 
@@ -752,8 +881,11 @@ NEXUS_API int nexus_start_instance(int id)
         char serial[32];
         if (nx_adb_connect(adb_port, serial, sizeof(serial)) == 0) {
             LOCK();
-            nx_strlcpy(rt->adb_serial, serial, sizeof(rt->adb_serial));
-            rt->adb_ready = true;
+            NxRuntime *rt2 = rt_find(id);
+            if (rt2) {
+                nx_strlcpy(rt2->adb_serial, serial, sizeof(rt2->adb_serial));
+                rt2->adb_ready = true;
+            }
             UNLOCK();
         }
     }
@@ -770,9 +902,11 @@ NEXUS_API int nexus_start_instance(int id)
     }
 
     LOCK();
-    uint64_t started_pid = rt->pid;
+    NxRuntime *rt4 = rt_find(id);
+    uint64_t started_pid = rt4 ? rt4->pid : 0;
     UNLOCK();
-    nx_watchdog_notify_started(id, started_pid);
+    if (started_pid != 0)
+        nx_watchdog_notify_started(id, started_pid);
     engine_event_log(id, NEXUS_LOG_INFO, "instance started");
     return 0;
 }
@@ -811,15 +945,28 @@ static int stop_instance_internal(int id, bool force)
     }
 
     LOCK();
-    rt->pid = 0;
-    rt->started_at = 0;
-    rt->cpu_usage = 0;
-    rt->ram_usage_mb = 0;
-    rt->adb_ready = false;
-    rt->adb_serial[0] = '\0';
-    rt->state = NEXUS_STATE_STOPPED;
-    st->restart_count = rt->restart_count;
-    nx_store_save(&g_store);
+    /* Re-find BOTH pointers: the unlocked QMP/wait window above is long
+     * enough (up to ~9.5 s) for a concurrent delete to compact
+     * g_store.items (st would dangle into another instance) or to release
+     * and re-use this runtime slot (rt).  Delete removes st and rt in the
+     * same critical section, so they are both valid or both gone. */
+    st = nx_store_find(&g_store, id);
+    rt = rt_find(id);
+    if (st && rt) {
+        rt->pid = 0;
+        rt->started_at = 0;
+        rt->cpu_usage = 0;
+        rt->ram_usage_mb = 0;
+        rt->adb_ready = false;
+        rt->adb_serial[0] = '\0';
+        rt->state = NEXUS_STATE_STOPPED;
+        if (rt->sample_live) {
+            nx_proc_close(&rt->sample_proc);
+            rt->sample_live = false;
+        }
+        st->restart_count = rt->restart_count;
+        nx_store_save(&g_store);
+    }
     UNLOCK();
 
     nx_watchdog_notify_stopped(id);
@@ -855,7 +1002,11 @@ NEXUS_API int nexus_pause_instance(int id)
     int rc = nx_qmp_stop(&q);
     nx_qmp_close(&q);
     if (rc == 0) {
-        LOCK(); rt->state = NEXUS_STATE_PAUSED; UNLOCK();
+        LOCK();
+        NxRuntime *rt2 = rt_find(id);
+        if (rt2 && rt2->pid > 0)
+            rt2->state = NEXUS_STATE_PAUSED;
+        UNLOCK();
         notify_state(id, NEXUS_STATE_PAUSED);
         engine_event_log(id, NEXUS_LOG_INFO, "paused (QMP stop)");
     }
@@ -878,7 +1029,11 @@ NEXUS_API int nexus_resume_instance(int id)
     int rc = nx_qmp_cont(&q);
     nx_qmp_close(&q);
     if (rc == 0) {
-        LOCK(); rt->state = NEXUS_STATE_RUNNING; UNLOCK();
+        LOCK();
+        NxRuntime *rt2 = rt_find(id);
+        if (rt2 && rt2->pid > 0)
+            rt2->state = NEXUS_STATE_RUNNING;
+        UNLOCK();
         notify_state(id, NEXUS_STATE_RUNNING);
         engine_event_log(id, NEXUS_LOG_INFO, "resumed (QMP cont)");
     }
@@ -965,11 +1120,16 @@ NEXUS_API int nexus_set_config(int id, const NexusInstanceConfig *cfg)
     UNLOCK();
 
     /* Apply live priority if running. */
+    uint64_t live_pid = 0;
+    LOCK();
     NxRuntime *rt = rt_find(id);
-    if (rt && rt->pid > 0) {
+    if (rt && rt->pid > 0)
+        live_pid = rt->pid;
+    UNLOCK();
+    if (live_pid != 0) {
         NxProcess h;
         memset(&h, 0, sizeof(h));
-        if (nx_proc_attach(rt->pid, &h) == 0) {
+        if (nx_proc_attach(live_pid, &h) == 0) {
             nx_proc_set_priority_low(&h, cfg->low_priority);
             nx_proc_close(&h);
         }
@@ -1274,8 +1434,11 @@ NEXUS_API int nexus_adb_command(int id, const char *args, char *out,
     nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
     UNLOCK();
 
-    /* Tokenize on spaces (documented limitation). */
-    static char buf[2048]; /* engine entry points are CLI/GUI serialized */
+    /* Tokenize on spaces (documented limitation: quoted args are not
+     * supported).  LOCAL buffer: no engine lock is held here, so a
+     * shared static would corrupt under concurrent callers (watchdog
+     * callbacks + GUI can run in parallel with the CLI thread). */
+    char buf[2048];
     char *tokens[40];
     int ntok = 0;
     nx_strlcpy(buf, args, sizeof(buf));
@@ -1454,9 +1617,15 @@ NEXUS_API int nexus_read_events(int id, char *out, int out_len, int tail_lines)
     char path[NEXUS_MAX_PATH];
     event_log_path(id, path, sizeof(path));
 
-    static char big[512 * 1024];
-    long n = nx_read_file(path, big, sizeof(big));
-    if (n <= 0) return 0; /* no events yet is success, empty output */
+    /* Heap buffer: 512 KiB is too large for a stack frame, and a static
+     * would corrupt when two threads read events concurrently. */
+    char *big = (char *)malloc(512 * 1024);
+    if (!big) return -1;
+    long n = nx_read_file(path, big, 512 * 1024);
+    if (n <= 0) {
+        free(big);
+        return 0; /* no events yet is success, empty output */
+    }
 
     /* Walk backwards to find the start of the last N lines. */
     int lines = 0;
@@ -1472,6 +1641,7 @@ NEXUS_API int nexus_read_events(int id, char *out, int out_len, int tail_lines)
     if (len >= out_len) len = out_len - 1;
     memcpy(out, big + start, (size_t)len);
     out[len] = '\0';
+    free(big);
     return 0;
 }
 

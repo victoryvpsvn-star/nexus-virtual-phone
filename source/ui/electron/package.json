@@ -40,7 +40,7 @@
     },
     "extraResources": [
       {
-        "from": "../../../build/windows",
+        "from": "../../../build-windows",
         "to": "engine",
         "filter": ["nexus.exe", "NexusAndroid.exe", "*.dll"]
       }

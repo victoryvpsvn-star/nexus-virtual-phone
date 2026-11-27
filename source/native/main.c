@@ -69,9 +69,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         if (!AttachConsole(ATTACH_PARENT_PROCESS)) {
             fresh_console = AllocConsole();
         }
-        freopen("CONOUT$", "w", stdout);
-        freopen("CONOUT$", "w", stderr);
-        freopen("CONIN$", "r", stdin);
+        if (!freopen("CONOUT$", "w", stdout)) { /* keep streams valid */ }
+        if (!freopen("CONOUT$", "w", stderr)) { /* best effort */ }
+        if (!freopen("CONIN$", "r", stdin))    { /* best effort */ }
 
         rc = cli_main(__argc, __argv);
 

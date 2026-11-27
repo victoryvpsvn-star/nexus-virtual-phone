@@ -127,6 +127,23 @@ static long long file_size_bytes(const char *path)
 #endif
 }
 
+/* Does path look like a real qcow2 image?  A valid qcow2 always starts
+ * with the magic "QFI\xfb" and needs at least header + refcount table +
+ * refcount block + L1 table, one cluster each.  Even at the minimum
+ * cluster size of 512 bytes that is 4*512 = 2048 bytes, so anything
+ * <= 512 bytes can never be a valid qcow2.  We only ever boot these
+ * disks with an explicit format=qcow2, so a file failing this check is
+ * a failed/interrupted create or a stray file -- never bootable data. */
+static bool disk_looks_valid_qcow2(const char *path)
+{
+    if (file_size_bytes(path) <= 512)
+        return false;
+    char magic[5] = {0};
+    if (nx_read_file(path, magic, sizeof(magic)) != 4)
+        return false;
+    return memcmp(magic, "QFI\xfb", 4) == 0;
+}
+
 /* Replace every char outside [A-Za-z0-9._-] with '_' so the value is safe
  * to embed in the QEMU process name.  The engine already validates names
  * (nx_name_valid allows spaces); this is defense in depth. */
@@ -172,7 +189,10 @@ static int instance_id_from_dir(const char *dir)
 /* qemu_exe / img_exe are documented out-param caches ("Writes resolved exe
  * into p->qemu_exe" per qemu_launcher.h).  The const on NxLaunchPaths *p
  * protects the *path* fields; callers always pass a mutable stack struct,
- * so writing the cache through this helper is safe in practice. */
+ * so writing the cache through this helper is safe in practice.  (Writing
+ * through the const-cast is defined behavior per C11 6.7.3p7 as long as the
+ * pointed-to object is NOT itself defined const -- char bytes accessed via
+ * char*, so no strict-aliasing concern either.) */
 static void launch_cache_exe(const char *dst_in, const char *src)
 {
     if (!dst_in || !src)
@@ -275,13 +295,18 @@ int nx_launch_provision(const NxLaunchPaths *p, const NexusInstanceConfig *cfg)
     if (nx_mkdir_p(logs) != 0)
         return -2;
 
-    /* 3. Already provisioned?  (existing non-empty disk) */
-    long long sz = file_size_bytes(p->disk_path);
-    if (sz > 0)
+    /* 3. Already provisioned?  Only a VALID qcow2 (magic + sane size)
+     *    counts: accepting any non-empty file (v1 of this check) let a
+     *    0-byte/partial/garbage leftover brick every later boot because
+     *    QEMU is handed format=qcow2 and rejects the file.  Anything that
+     *    fails disk_looks_valid_qcow2 is discarded so qemu-img create
+     *    starts clean.  This matches nx_launch_disk_state's verdict, so
+     *    provisioning can never "succeed" with a disk it would call
+     *    invalid one call later. */
+    if (disk_looks_valid_qcow2(p->disk_path))
         return 0;
-    if (sz == 0)
-        nx_delete_file(p->disk_path);       /* discard 0-byte leftover so
-                                               qemu-img create starts clean */
+    if (nx_file_exists(p->disk_path))
+        nx_delete_file(p->disk_path);
 
     /* 4. Build argv: qemu-img create -f qcow2 <disk> <storage_gb>G
      *    (writable stack buffers: nx_proc_spawn takes char*const[]) */
@@ -360,8 +385,11 @@ int nx_launch_provision(const NxLaunchPaths *p, const NexusInstanceConfig *cfg)
     if (img_status > 0)
         return -3;                          /* qemu-img itself failed      */
 
-    /* 7. Authoritative success check: a freshly created qcow2 (header +
-     *    refcount/L1 tables) is always a few hundred KB, never 0 bytes. */
+    /* 7. Authoritative success check: the create must have produced a
+     *    non-empty file (a real qcow2 is always a few hundred KB; 0 bytes
+     *    means the create never wrote anything).  Kept lenient on purpose:
+     *    strict qcow2 validation happens on the NEXT provision via
+     *    disk_looks_valid_qcow2, which would recreate a bad disk. */
     if (file_size_bytes(p->disk_path) <= 0)
         return -3;
 
@@ -561,10 +589,11 @@ int nx_launch_disk_state(const NxLaunchPaths *p)
         return 0;                           /* no disk yet                 */
 
     /* nx_proc_spawn has no output capture, so instead of parsing
-     * "qemu-img info" we use the cheap, honest check: a provisioned qcow2
-     * is always well over 512 bytes (header + refcount/L1 tables), while a
-     * failed/interrupted create leaves 0 bytes. */
-    return (file_size_bytes(p->disk_path) > 512) ? 1 : 0;
+     * "qemu-img info" we use the cheap, honest check shared with
+     * nx_launch_provision: a valid qcow2 carries the "QFI\xfb" magic and
+     * is well over 512 bytes (header + refcount/L1 tables), while a
+     * failed/interrupted create does not. */
+    return disk_looks_valid_qcow2(p->disk_path) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ */

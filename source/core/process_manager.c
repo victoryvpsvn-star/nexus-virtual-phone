@@ -68,6 +68,7 @@
 #  include <fcntl.h>
 #  include <sys/wait.h>
 #  include <sys/resource.h>
+#  include <sys/stat.h>
    extern char **environ;         /* POSIX; some strict modes hide it        */
 #endif
 
@@ -887,7 +888,9 @@ static int nx__tool_env_name(const char *name, char *out, int out_len)
     return 0;
 }
 
-/* Try dir/<fname>; returns 0 and fills out (full path) when it exists. */
+/* Try dir/<fname>; returns 0 and fills out (full path) when it exists
+ * AND is a regular file (a directory named like the tool must not shadow
+ * the real executable). */
 static int nx__tool_try_dir(const char *dir, const char *fname,
                             char *out, int out_len)
 {
@@ -897,7 +900,20 @@ static int nx__tool_try_dir(const char *dir, const char *fname,
     if (dlen + flen + 2 > sizeof(cand)) return -1;   /* would not fit */
 
     nx_path_join(cand, sizeof(cand), dir, fname);
-    if (!nx_file_exists(cand)) return -1;
+#ifdef _WIN32
+    wchar_t wcand[NEXUS_MAX_PATH * 2 + 192];
+    if (nx_utf8_to_utf16(cand, wcand,
+                         (int)(sizeof(wcand) / sizeof(wcand[0]))) < 0)
+        return -1;
+    DWORD attr = GetFileAttributesW(wcand);
+    if (attr == INVALID_FILE_ATTRIBUTES ||
+        (attr & FILE_ATTRIBUTE_DIRECTORY))
+        return -1;                          /* missing or not a file */
+#else
+    struct stat st;
+    if (stat(cand, &st) != 0 || S_ISDIR(st.st_mode))
+        return -1;                          /* missing or not a file */
+#endif
     if ((int)strlen(cand) >= out_len) return -1;     /* caller buffer small */
     nx_strlcpy(out, cand, (size_t)out_len);
     return 0;

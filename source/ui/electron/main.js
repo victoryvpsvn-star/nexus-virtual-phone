@@ -11,7 +11,7 @@
  *   nexus create --name <n> [--cpu N] [--ram MB] [--disk GB] [--res WxH]
  *                 [--profile eco|balanced|performance|treo]
  *                 [--headless] [--adb] [--treo] [--json]
- *   nexus start|stop|restart|delete <id>
+ *   nexus start|stop|restart <id>   |  nexus delete <id> -y
  *   nexus clone <id> <new-name>
  *   nexus treo <id> on|off
  *   nexus batch start|stop                       (staggered by the engine)
@@ -53,7 +53,8 @@ let engineBin = null; // resolved lazily, then cached
 /* ------------------------------------------------------------------ */
 /* Engine (CLI) binary resolution                                      */
 /* Order: NEXUS_BIN env -> resourcesPath/engine/nexus(.exe) ->          */
-/*        <repo>/build/{windows,linux}/nexus(.exe) -> PATH lookup      */
+/*        <repo>/build-windows/nexus.exe (MinGW cross build, Windows)   */
+/*        <repo>/build/nexus(.exe) (native build) -> PATH lookup       */
 /* ------------------------------------------------------------------ */
 function resolveEngine() {
   if (engineBin) return engineBin;
@@ -65,10 +66,10 @@ function resolveEngine() {
   }
   const repoRoot = path.join(__dirname, '..', '..', '..'); // source/ui/electron -> repo
   if (isWin) {
-    candidates.push(path.join(repoRoot, 'build', 'windows', 'nexus.exe'));
+    /* scripts/build_windows.sh + CI put the cross build in build-windows/ */
+    candidates.push(path.join(repoRoot, 'build-windows', 'nexus.exe'));
     candidates.push(path.join(repoRoot, 'build', 'nexus.exe'));
   } else {
-    candidates.push(path.join(repoRoot, 'build', 'linux', 'nexus'));
     candidates.push(path.join(repoRoot, 'build', 'nexus'));
   }
   for (const c of candidates) {
@@ -282,17 +283,19 @@ ipcMain.handle('create-instance', async (_e, cfg) => {
   return { ok: true, id: parsed ? (parsed.id != null ? parsed.id : parsed.instance_id) : null, output: parsed ? JSON.stringify(parsed) : r.stdout.trim() };
 });
 
-const simple = (cmd) => async (_e, id) => {
+const simple = (cmd, extra) => async (_e, id) => {
   const intId = parseInt(id, 10);
   if (!Number.isInteger(intId) || intId < 1) throw new Error('Invalid instance id.');
-  const r = await runCli([cmd, intId]);
+  const r = await runCli([cmd, intId].concat(extra || []));
   if (!r.ok) throw new Error(r.error);
   return { ok: true, output: (r.stdout || '').trim() };
 };
 ipcMain.handle('start-instance', simple('start'));
 ipcMain.handle('stop-instance', simple('stop'));
 ipcMain.handle('restart-instance', simple('restart'));
-ipcMain.handle('delete-instance', simple('delete'));
+/* The renderer asks the user for confirmation before invoking this channel;
+ * -y keeps the headless CLI call from ever blocking on a prompt. */
+ipcMain.handle('delete-instance', simple('delete', ['-y']));
 
 ipcMain.handle('clone-instance', async (_e, srcId, newName) => {
   const intId = parseInt(srcId, 10);

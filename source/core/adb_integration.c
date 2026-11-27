@@ -95,11 +95,35 @@
  *
  * STATIC STATE (kept minimal + documented)
  * ----------------------------------------
- *   g_adb_exe[]     - resolved adb path, written once by nx_adb_init().
+ *   g_adb_exe[]     - resolved adb path. Written by the FIRST nx_adb_init()
+ *                     call only (s_adb_scanned latches it); the engine calls
+ *                     that from nexus_init() on the main thread BEFORE the
+ *                     watchdog thread is created, so every later access --
+ *                     including concurrent nx_adb_run() from the watchdog
+ *                     keep-alive and the CLI/GUI thread -- is a read of
+ *                     immutable data. No lock needed.
+ *   s_adb_scanned   - one-shot guard: resolution is attempted exactly once
+ *                     per process. Without it, a missing adb made every
+ *                     watchdog keep-alive tick and every CLI input op
+ *                     re-walk env + <data>/tools + PATH (a stat() storm)
+ *                     and two threads could race inside nx_tool_find's
+ *                     write into g_adb_exe (benign-looking, still C11 UB).
+ *                     Env, PATH and the data dir are all fixed by the time
+ *                     the engine's single init call runs, so retrying the
+ *                     scan later can never find anything new.
  *   g_rec_*         - single recorder state (active flag, port, growable
  *                     buffer 4KB..1MB, start timestamp). Single-recorder by
- *                     design: the engine serializes instance input.
- *   s_tmp_seq       - Windows only, InterlockedIncrement'd temp-name counter.
+ *                     design and SINGLE-THREAD by construction: the only
+ *                     writers are the engine's nexus_input_* / macro entry
+ *                     points, which the engine serializes (CLI/GUI are one
+ *                     command at a time). The watchdog keep-alive path
+ *                     (wd_keep_alive -> nexus_keep_alive_now) calls
+ *                     nx_input_keep_alive() DIRECTLY and never records, so
+ *                     it cannot touch g_rec_* -- verified: recording a
+ *                     keep-alive would poison every macro anyway.
+ *   s_tmp_seq       - Windows only, InterlockedIncrement'd temp-name counter
+ *                     (atomic: two concurrent nx_adb_run() calls are legal
+ *                     and must not share a capture file).
  */
 
 #ifndef _WIN32
@@ -165,6 +189,7 @@
 /* ------------------------------------------------------------------ */
 
 static char g_adb_exe[NEXUS_MAX_PATH] = {0};
+static bool s_adb_scanned = false;  /* one-shot resolution guard (header) */
 
 static bool     g_rec_active   = false;  /* recording in progress          */
 static int      g_rec_port     = -1;     /* port being recorded            */
@@ -586,8 +611,14 @@ static int nx__spawn_capture(char *const argv[], char *out, int out_len,
 
 int nx_adb_init(void)
 {
-    if (!g_adb_exe[0])
+    /* One-shot: resolve exactly once per process, then freeze g_adb_exe.
+     * The first call happens on the engine's main thread before the
+     * watchdog exists (nexus_init), which makes every later concurrent
+     * read race-free without a lock; see the STATIC STATE notes above. */
+    if (!s_adb_scanned) {
+        s_adb_scanned = true;
         (void)nx_tool_find("adb", g_adb_exe, (int)sizeof(g_adb_exe));
+    }
     /* Always 0: availability is queried via nx_adb_available(). */
     return 0;
 }
@@ -976,14 +1007,23 @@ int nx_macro_play(int port, const char *macro_name, int repeat_count)
     if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
         return -3;
 
-    char *buf = (char *)malloc((size_t)NX_MACRO_CAP + 1);
+    /* +2 so a file larger than the 1MB budget is DETECTED (nread > cap)
+     * instead of silently playing a truncated prefix: a cut-final-line can
+     * still parse as a valid event, which would replay data the recorder
+     * never wrote in that form. Legit recordings are <= cap by construction
+     * (nx_macro_save_event enforces the same budget). */
+    char *buf = (char *)malloc((size_t)NX_MACRO_CAP + 2);
     NxMacroEvent *ev = NULL;
     size_t ev_n = 0, ev_cap = 0;
     int rc = 0;
 
     if (!buf) return -3;
-    long nread = nx_read_file(path, buf, (size_t)NX_MACRO_CAP + 1);
+    long nread = nx_read_file(path, buf, (size_t)NX_MACRO_CAP + 2);
     if (nread < 0) { free(buf); return -3; }        /* missing/unreadable */
+    if (nread > (long)NX_MACRO_CAP) {               /* over budget: reject */
+        free(buf);
+        return -3;
+    }
 
     /* --- validate + parse everything BEFORE executing anything ------- */
     char *p = buf;

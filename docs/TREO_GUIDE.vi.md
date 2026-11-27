@@ -99,9 +99,25 @@ nexus stop 1
 - Máy `nong-1-template` (không start) chính là "snapshot" của bạn: ổ đĩa qcow2 được copy nguyên vẹn.
 - Máy chính hỏng, bị ban, dính lỗi lạ → `nexus delete` máy hỏng, clone lại từ template là có máy
   mới sạch sẽ trong vài phút, không phải cài lại Android + game.
-- Mẹo: treo 5 máy giống nhau? Cài chuẩn 1 máy, clone 4 máy còn lại, đổi tên từng máy.
+- Mẹo: treo 5 máy giống nhau? Cài chuẩn 1 máy, clone 4 máy còn lại — mỗi lệnh `nexus clone`
+  sẽ đặt tên riêng cho từng bản sao ngay khi clone.
 
-Bây giờ máy đã ở chế độ treo: bạn tắt máy thật đi ngủ, máy ảo vẫn chạy và tự vá lỗi.
+**Bước 6 — Bật “lính gác” canh máy qua đêm (`nexus watch`):**
+
+Watchdog là một thread **bên trong tiến trình Nexus** — nó chỉ hoạt động khi có một tiến trình
+Nexus đang chạy. Chạy `nexus start` xong rồi đóng terminal thì không còn ai canh máy nữa. Vì vậy
+trước khi đi ngủ, mở một terminal riêng và để lệnh này chạy suốt đêm:
+
+```bash
+nexus watch     # treo daemon: tự khởi động lại khi crash, keep-alive, restart định kỳ
+```
+
+- `watch` chạy cho tới khi bạn nhấn **Ctrl+C**. Thoát `watch` **không** tắt máy ảo — QEMU vẫn
+  chạy, và lần chạy Nexus sau sẽ “nhận nuôi” lại đúng tiến trình cũ qua pidfile.
+- Treo máy qua đêm nghĩa là **máy thật phải để bật** (tắt màn hình thoải mái). Host mà tắt thì
+  mọi thứ tắt theo — treo máy ảo không thay thế được việc để host chạy.
+
+Bây giờ máy đã ở chế độ treo thực sự: bạn cứ đi ngủ, máy ảo vẫn chạy và tự vá lỗi nhờ `watch`.
 
 ## 3. Bảng cấu hình đề xuất theo số máy
 
@@ -113,7 +129,7 @@ core; hãy giảm nếu máy yếu hơn. `--storage` để mặc định 16GB l�
 | 1 máy (dùng chính) | 4 | 4096 MB | `--profile performance` | Mượt nhất, đủ cho game nặng. |
 | 2–3 máy | 2–3 | 3072 MB | `--profile treo` | Cân bằng, treo qua đêm ổn. |
 | 5 máy | 2 | 2048 MB | `--profile treo` + `--headless` | Mức phổ biến nhất cho farm treo. |
-| 10 máy | 1–2 | 1536 MB | `--profile eco` + `--headless` | Game nhẹ / app idle. Bật `--low-priority`. |
+| 10 máy | 1–2 | 1536 MB | `--profile eco` + `--headless` | Game nhẹ / app idle. Eco tự hạ priority QEMU xuống mức thấp. |
 | 20+ máy | 1 | 1024–1536 MB | `--profile eco` + `--headless` | Chỉ nên chạy app rất nhẹ; cần máy thật mạnh. |
 
 Lưu ý thực tế:
@@ -133,14 +149,16 @@ tắt máy đi ngủ:
 
 Một thread trong Nexus **cứ ~2 giây kiểm tra một lần** mọi máy đang RUNNING: QEMU còn sống không?
 PID còn hiệu lực không? Nếu QEMU chết bất ngờ (crash, hết ram, bị OS giết), watchdog tự gọi lại
-trình tự start đầy đủ cho máy đó — không cần bạn bấm gì.
+trình tự start đầy đủ cho máy đó — không cần bạn bấm gì. Lưu ý: thread này sống trong tiến trình
+Nexus, nên nó chỉ canh được máy khi có tiến trình Nexus đang chạy (`nexus watch`, hoặc GUI đang
+mở) — xem [Bước 6](#2-quy-trình-tạo-máy-treo-chuẩn-từng-bước).
 
 ### 4.2 Backoff 30 giây → 2 giờ — chống restart cuồng loạn
 
 Nếu máy crash liên tục (VD: đĩa hỏng, ISO lỗi), restart ngay lập tức liên tục sẽ đốt CPU và đĩa.
 Nexus dùng **backoff lũy thừa**: lần crash đầu chờ 30 giây, các lần sau chờ gấp dần (1, 2, 4 phút…
-tối đa 2 giờ giữa 2 lần restart). Bạn có thể đặt trần số lần restart bằng `max_restarts` cho từng
-máy (0 = không giới hạn). Khi bạn chủ động `nexus start`, backoff reset về 0.
+tối đa 2 giờ giữa 2 lần restart). Bạn có thể đặt trần số lần restart bằng `--max-restarts N` khi
+tạo máy cho từng máy (0 = không giới hạn). Khi bạn chủ động `nexus start`, backoff reset về 0.
 
 ### 4.3 Keep-alive — chống app "ngủ" vì tưởng bạn bỏ đi
 
@@ -152,9 +170,9 @@ Muốn thử tay: `nexus keepalive 1`.
 ### 4.4 Daily restart — khởi động lại giờ thấp điểm
 
 Chạy Android liên tục nhiều ngày sẽ rác RAM, app nặng dần. Nexus cho phép hẹn **restart sạch vào
-một giờ cố định** (mặc định treo mode đặt giờ thấp điểm như 4 giờ sáng). Máy sẽ được tắt và mở lại
-đúng giờ đó mỗi ngày — như "trọng tài" gọi nghỉ giải lao. Tắt tính năng này bằng cách đặt
-`daily_restart_hour` = -1.
+một giờ cố định** (mặc định treo mode đặt 4 giờ sáng; chỉnh bằng `--daily-restart H` khi tạo máy,
+đặt `-1` để tắt). Máy sẽ được tắt và mở lại đúng giờ đó mỗi ngày — như "trọng tài" gọi nghỉ
+giải lao. Lịch restart tính theo ngày lịch địa phương nên không bị lệch khi đổi giờ DST.
 
 ### 4.5 Event log — xem lịch sử máy đã trải qua gì
 
@@ -206,14 +224,15 @@ Treo nhiều máy thì RAM là vàng. Theo thứ tự hiệu quả:
 1. **`--headless` luôn bật khi treo** — không mở cửa sổ VNC, tiết kiệm được cả chục MB mỗi máy và
    bớt gánh nặng đồ họa. Cần nhìn máy thì `nexus screenshot` là đủ.
 2. **`--profile eco` cho máy nhẹ** — máy chạy app idle không cần ưu tiên cao: eco hạ priority
-   QEMU xuống thấp, máy thật không giật khi bạn làm việc khác.
-3. **`--low-priority`** — tương tự, ép tiến trình QEMU xuống background priority (Windows) /
-   nice cao (Linux).
+   QEMU xuống thấp (Windows: below normal; Linux: nice cao), máy thật không giật khi bạn làm
+   việc khác.
+3. **Treo mode (`--treo`) cũng tự hạ priority** — không có flag `--low-priority` riêng; muốn
+   priority thấp thì dùng `--profile eco` hoặc để `--treo` bật (treo mode tự bật low priority).
 4. **Giảm resolution và DPI** — treo máy không cần đẹp: `--width 720 --height 1280 --dpi 160`
    thay vì 1080p giúp bớt gánh framebuffer + vẽ hình.
 5. **Giảm RAM mỗi máy xuống mức tối thiểu mà game chịu chạy** — thử 1536 MB trước, nếu game bị
    giết vì hết RAM thì tăng lên 2048. Đừng mặc định 4GB cho máy treo app nhẹ.
-6. **Đặt `daily_restart_hour` đúng giờ thấp điểm** để máy không rác bộ nhớ dần theo tuần.
+6. **Đặt `--daily-restart` đúng giờ thấp điểm khi tạo máy** để máy không rác bộ nhớ dần theo tuần.
 7. **Đĩa để trên SSD** — qcow2 là file sparse, trên HDD sẽ là điểm nghẽn khi nhiều máy cùng ghi.
 
 ## 7. Xử lý sự cố
@@ -228,9 +247,10 @@ Treo nhiều máy thì RAM là vàng. Theo thứ tự hiệu quả:
 | Game tự pause sau vài tiếng dù keep-alive bật | Interval keep-alive quá dài với game đó | Thử `nexus keepalive <id>` tay xem game có chạy lại không; nếu có, giảm `keep_alive_interval_sec` xuống 30. |
 | Không thấy cửa sổ máy ảo | Máy tạo với `--headless` | Bình thường — dùng `nexus screenshot <id>` hoặc mở VNC viewer tới `127.0.0.1:5901`. |
 | Hai người dùng/nhiều terminal báo lỗi lock | Nexus chỉ cho **một** manager chạy cùng lúc (nexus.lock) | Đóng manager/GUI đang mở. Đây là chủ ý, để tránh 2 tiến trình cùng ghi instances.json. |
+| Qua đêm máy crash mà không thấy tự khởi động lại | Không có tiến trình Nexus nào đang chạy (đã đóng terminal sau `nexus start`) | Mở một terminal riêng, chạy `nexus watch` và để nó chạy suốt đêm — xem Bước 6 ở trên. |
 
-Vẫn kẹt? Xem thêm [INSTALLATION.md](INSTALLATION.md) (tiếng Anh) và event log — 90% câu trả lời
-nằm trong `nexus events <id>`.
+Vẫn kẹt? Xem thêm [INSTALLATION.md](INSTALLATION.md) (tiếng Anh) và event log — phần lớn câu
+trả lời nằm trong `nexus events <id>`.
 
 ---
 

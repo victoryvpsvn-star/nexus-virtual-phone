@@ -213,16 +213,28 @@ Cross-compiling Windows binaries from Linux: `sudo apt install mingw-w64 && ./sc
 `nexus doctor` prints a human-readable report and is the first thing to run on any new machine:
 
 ```
-Nexus Android Emulator 2.0.0 - environment check
-  [OK]   qemu-system-x86_64  8.2.0   (C:\Program Files\qemu\qemu-system-x86_64.exe)
-  [OK]   qemu-img            8.2.0   (C:\Program Files\qemu\qemu-img.exe)
-  [OK]   adb                 35.0.0  (C:\platform-tools\adb.exe)
-  [OK]   acceleration         whpx   (hardware virtualization active)
-  Data dir: C:\Users\you\AppData\Local\NexusAndroidEmulator
+Nexus Environment Doctor
+========================
+[OK] qemu-system-x86_64 : C:\Program Files\qemu\qemu-system-x86_64.exe
+[OK] qemu-img : C:\Program Files\qemu\qemu-img.exe
+[OK] adb : C:\platform-tools\adb.exe
+[OK] accel (WHPX) : assumed available - check 'systeminfo' Hyper-V Requirements; QEMU falls back to TCG automatically (accel=whpx:tcg)
+Data dir: C:\Users\you\AppData\Local\NexusAndroidEmulator
+
+Tips:
+  * Put qemu-system-x86_64 and qemu-img in one folder and point NEXUS_QEMU_DIR at it (or install them on PATH).
+  * adb ships with Android 'platform-tools'; point NEXUS_ADB_DIR at its folder.
+  * WHPX needs the 'Windows Hypervisor Platform' optional feature (Turn Windows features on or off).
+  [OK ] adb             : C:\platform-tools\adb.exe
+  [OK ] data directory : C:\Users\you\AppData\Local\NexusAndroidEmulator
+  instances stored     : 0
+  default ISO          : (none - run: nexus image import)
+  manager version      : v2.0.0
 ```
 
-All four lines `[OK]` → you are ready to create and start instances. Any `[MISSING]`/`[FAIL]`
-line tells you exactly which step above to redo.
+The first four `[OK]` lines (QEMU, qemu-img, ADB, acceleration) → you are ready to create and start
+instances. Any `[MISSING]` / `[X  ]` line tells you exactly which step above to redo (on Linux the
+acceleration line reads `accel (KVM)` and reports `/dev/kvm` status).
 
 ---
 

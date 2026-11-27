@@ -112,6 +112,17 @@ static int q_wsa_init_once(void)
 /* Small socket helpers                                                */
 /* ------------------------------------------------------------------ */
 
+/* Per-send SIGPIPE suppression where the flag exists (Linux/Android).
+ * macOS/BSD (no MSG_NOSIGNAL) get SO_NOSIGPIPE set at socket creation
+ * in nx_qmp_connect instead. Without one of these, send() on a socket
+ * whose peer (QEMU) died raises SIGPIPE and KILLS the manager process.
+ * Windows has no SIGPIPE. */
+#ifdef MSG_NOSIGNAL
+  #define Q_SEND_FLAGS MSG_NOSIGNAL
+#else
+  #define Q_SEND_FLAGS 0
+#endif
+
 static void q_sock_close(q_sock s)
 {
 #ifdef _WIN32
@@ -203,7 +214,7 @@ static int q_send_all(q_sock s, const char *buf, size_t len, uint64_t deadline)
 {
     size_t off = 0;
     while (off < len) {
-        int n = (int)send(s, buf + off, (int)(len - off), 0);
+        int n = (int)send(s, buf + off, (int)(len - off), Q_SEND_FLAGS);
         if (n > 0) {
             off += (size_t)n;
             continue;
@@ -232,8 +243,9 @@ typedef struct {
     size_t len;                 /* valid bytes in buf                   */
 } QLineBuf;
 
-/* Read one '\n'-terminated line; strips trailing CR/LF. Lines longer
- * than line_sz are copied truncated (but fully consumed from the wire).
+/* Read one '\n'-terminated line; strips trailing CR/LF. A line with no
+ * '\n' that fills the 8KB accumulation buffer aborts with -1 (a real
+ * QMP greeting/response/event never exceeds 8KB).
  * Returns 1 = line read, 0 = timeout, -1 = transport error / overflow. */
 static int q_read_line(q_sock s, QLineBuf *b, char *line, int line_sz,
                        uint64_t deadline)
@@ -398,6 +410,15 @@ int nx_qmp_connect(int port, int timeout_ms, NxQmp *q)
     if (s < 0)
         return -1;
 #endif
+    /* macOS/BSD: per-socket SIGPIPE suppression (Linux uses MSG_NOSIGNAL
+     * per send in q_send_all; see Q_SEND_FLAGS). Best effort. */
+#if !defined(_WIN32) && defined(SO_NOSIGPIPE)
+    {
+        int nosig = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
+    }
+#endif
+
     if (q_set_nonblocking(s) != 0)
         goto fail;
 
@@ -672,7 +693,13 @@ void nx_qmp_close(NxQmp *q)
 {
     if (!q)
         return;
-    if (q->sock >= 0) {
+    /* sock==0 is a VALID fd on POSIX (daemon with closed stdin can get
+     * socket()==0), but a ZERO-INITIALIZED struct also reads sock==0 with
+     * handshaked==false -- close(0) would close stdin! Only close fd 0
+     * when connect() actually put a live socket there (handshaked==true);
+     * a never-connected struct (zeroed or failed connect, sock==-1) is a
+     * safe no-op. */
+    if (q->sock > 0 || (q->sock == 0 && q->handshaked)) {
         q_sock s = q_sock_from_int(q->sock);
         q_sock_close(s);
     }

@@ -49,6 +49,12 @@
 #include "nexus_core.h"
 #include "util.h"
 
+/* ARRAYSIZE ships in mingw-w64's winnt.h; the guarded fallback keeps
+ * older MinGW flavors (mingw.org w32api) compiling this file first try. */
+#ifndef ARRAYSIZE
+#define ARRAYSIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Identifiers                                                         */
 /* ------------------------------------------------------------------ */
@@ -366,7 +372,7 @@ static void refresh_list(void)
 {
     NexusInstanceInfo infos[NEXUS_MAX_INSTANCES];
     RowShadow next[NEXUS_MAX_INSTANCES];
-    int n, i, col;
+    int n, i, col, same_ids;
 
     if (g_hwnd_list == NULL) {
         return;
@@ -409,8 +415,18 @@ static void refresh_list(void)
     }
 
     /* 2. Membership changed -> rebuild the whole list (v1 did this every
-     *    tick; here it only happens when instances are added/removed). */
-    if (n != g_shadow_count) {
+     *    tick; here it only happens when instances are added/removed).
+     *    A delete + create within one tick keeps the row COUNT equal, so
+     *    the id column is compared as well: the diff path may only run
+     *    when every row still shows the same instance, otherwise the row
+     *    selection would silently follow a different instance id. */
+    same_ids = (n == g_shadow_count);
+    for (i = 0; same_ids && i < n; i++) {
+        if (next[i].id != g_shadow[i].id) {
+            same_ids = 0;
+        }
+    }
+    if (!same_ids) {
         int sel_id = selected_id();
         int shown = 0;
 
@@ -853,7 +869,7 @@ static LRESULT CALLBACK dlg_wnd_proc(HWND hwnd, UINT msg,
 static int show_dialog(int mode, const char *default_name)
 {
     MSG msg;
-    BOOL gm;
+    BOOL gm = TRUE;    /* only a real GetMessage() result can make it 0 */
     RECT rw;
     int w = 420;
     int h = (mode == DLG_MODE_CREATE) ? 430 : 190;
@@ -906,6 +922,12 @@ static int show_dialog(int mode, const char *default_name)
      * owner gets re-enabled, then let the outer loop see the WM_QUIT. */
     if (g_dlg_hwnd != NULL) {
         DestroyWindow(g_dlg_hwnd);
+    }
+    if (gm == 0) {
+        /* The nested loop consumed the WM_QUIT: re-post it, or the outer
+         * GetMessage loop in gui_run() would block forever on an empty
+         * queue (classic nested-message-loop WM_QUIT rule). */
+        PostQuitMessage((int)msg.wParam);
     }
     return g_dlg_ok;
 }
@@ -1101,7 +1123,12 @@ static void on_btn_start_all(HWND hwnd)
     (void)hwnd;
     if (g_hwnd_status) {
         SetWindowTextA(g_hwnd_status, "Starting all instances (staggered)...");
+        UpdateWindow(g_hwnd_status);  /* repaint before the thread blocks */
     }
+    /* The engine staggers launches with Sleep(3 s), so the GUI thread
+     * blocks for (stopped - 1) * 3 s here; the status text above is the
+     * busy indicator (documented, accepted freeze; 3000 ms = CLI default
+     * parity, see "nexus batch start --delay"). */
     nexus_batch_start(3000);                     /* 3 s between launches  */
     refresh_list();
 }
@@ -1111,7 +1138,10 @@ static void on_btn_stop_all(HWND hwnd)
     (void)hwnd;
     if (g_hwnd_status) {
         SetWindowTextA(g_hwnd_status, "Stopping all instances...");
+        UpdateWindow(g_hwnd_status);  /* repaint before the thread blocks */
     }
+    /* Graceful stop blocks the GUI thread (QMP quit + grace period per
+     * instance); the status text above is the busy indicator. */
     nexus_batch_stop(false);                     /* graceful stop         */
     refresh_list();
 }
@@ -1246,8 +1276,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg,
             if (rc == IDYES) {
                 if (g_hwnd_status) {
                     SetWindowTextA(g_hwnd_status, "Stopping all instances...");
+                    UpdateWindow(g_hwnd_status); /* repaint before blocking */
                 }
-                nexus_batch_stop(false);
+                nexus_batch_stop(false);         /* graceful: may block long */
             }
             /* IDNO: proceed. nexus_shutdown() after gui_run() detaches
              * the QEMU children instead of killing them, so they keep

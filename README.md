@@ -79,18 +79,21 @@ during low-traffic hours. Up to 64 instances are supported with persistent confi
   by `qemu-img`, one-time Android-x86 ISO installation (`image install-boot`), QMP control channel
   for pause/resume/screendump, ADB-backed input injection (tap/swipe/key/text/location).
 - **Security hardening** — no `system()`/`popen()` anywhere (argv-array spawns, no shell
-  injection), all service ports (ADB 5556+, VNC 5901+, QMP 4444+) bind to 127.0.0.1 only, a
-  single-manager lockfile prevents two managers corrupting state, instance names are validated
-  against a safe charset, config writes are atomic (tmp + rename).
+  injection), all service ports (ADB 5556+ on even numbers, VNC 5901+, QMP 4444+) bind to
+  127.0.0.1 only, a single-manager lockfile prevents two managers corrupting state, instance
+  names are validated against a safe charset, config writes are atomic (tmp + rename).
 - **Ultra-light manager** — a few hundred KB static C binary, ~5–10 MB RAM idle, <1% of one CPU
-  core with the 1 Hz-class watchdog running. No Electron, no telemetry, no bundled adware.
+  core with the 1 Hz-class watchdog running. No telemetry, no bundled adware, and the release
+  binaries are 100% native C — no Electron runtime is needed or shipped. (An optional Electron
+  dashboard lives in [source/ui/electron](source/ui/electron); it is a thin shell that spawns
+  the same `nexus` CLI and is not part of the release archives.)
 - **64 instances, persistent** — up to 64 managed instances with stable IDs, persistent
   `instances.json`, per-instance event logs, clone support, and staggered batch start to avoid
   I/O storms.
 - **Macros with real timing** — record tap/swipe sequences with actual measured delays and play
   them back N times.
 - **Screenshots without a window** — headless instances can still be captured via QMP
-  `screendump` (PNG).
+  `screendump` (PNG; needs QEMU >= 7.1).
 - **Doctor diagnostics** — `nexus doctor` verifies QEMU, qemu-img, ADB, and hardware acceleration
   (KVM on Linux, WHPX on Windows) and prints a human-readable report.
 
@@ -147,17 +150,17 @@ Treo/AFK guide (Vietnamese): [docs/TREO_GUIDE.vi.md](docs/TREO_GUIDE.vi.md).
 | `nexus help` | Show command help. |
 | `nexus version` | Print version (2.0.0) and build info. |
 | `nexus doctor` | Environment diagnostics: QEMU, qemu-img, ADB, KVM/WHPX acceleration. |
-| `nexus create <name> [options]` | Create an instance. Options: `--cpu N` (1–8), `--ram MB` (512–8192), `--storage GB` (4–128), `--profile eco\|balanced\|performance\|treo`, `--treo`, `--headless`, `--no-adb`, `--width W --height H`, `--dpi D`, `--android <ver>`. Returns the new instance id. |
-| `nexus list` | List all instances with id, name, state, ports, uptime. |
-| `nexus info <id>` | Detailed info: config, PID, live CPU/RAM metrics, restart count, last error. |
+| `nexus create <name> [options]` | Create an instance. Options: `--cpu N` (1–8), `--ram MB` (512–8192), `--disk GB` (4–128, alias `--storage`), `--res WxH` / `--width W --height H`, `--dpi D`, `--android <ver>`, `--profile eco\|balanced\|performance\|treo`, `--treo` / `--no-treo`, `--headless`, `--adb` / `--no-adb`, `--keep-alive [sec]` (10–3600), `--daily-restart H` (0–23, -1 disables), `--max-restarts N` (0 = unlimited), `--install` (boot the installer ISO on first start), `--json`. Returns the new instance id. |
+| `nexus list` | List all instances with id, name, state, ports, uptime (`--json` for machine output). |
+| `nexus info <id>` | Detailed info: config, PID, live CPU/RAM metrics, restart count, last error (`--json` for machine output). |
 | `nexus start <id>` | Start the instance (provisions the qcow2 disk on first start). |
-| `nexus stop <id>` | Graceful stop (QMP system_powerdown, then terminate). |
+| `nexus stop <id> [--force]` | Graceful stop (QMP system_powerdown, then terminate); `--force` kills the process immediately. |
 | `nexus restart <id>` | Stop then start. |
-| `nexus delete <id>` | Stop (if running) and delete the instance and its disk. |
+| `nexus delete <id> [-y]` | Stop (if running) and delete the instance and its disk (`-y` skips the confirmation prompt). |
 | `nexus clone <id> <new-name>` | Clone an existing instance's disk and config into a new instance. |
 | `nexus treo <id> <on\|off>` | Toggle treo stability mode (watchdog + keep-alive + auto-restart). |
-| `nexus batch <start\|stop> [--delay <ms>]` | Start/stop all instances, staggered to avoid I/O storms (default delay applies). |
-| `nexus screenshot <id> [out.png]` | Capture the screen via QMP `screendump` (PNG). Works headless. |
+| `nexus batch <start\|stop> [--delay <ms>] [--force]` | Start/stop all instances, staggered to avoid I/O storms (start delay default 3000 ms). |
+| `nexus screenshot <id> [out.png]` | Capture the screen via QMP `screendump` (PNG; requires QEMU >= 7.1). Works headless. Default file: `nexus_screenshot_<id>_<timestamp>.png` in the current directory. |
 | `nexus adb <id> <args...>` | Run an ADB command against the instance, e.g. `nexus adb 1 shell getprop ro.build.version.release`. |
 | `nexus install <id> <app.apk>` | Install an APK through ADB. |
 | `nexus uninstall <id> <package>` | Uninstall a package by name, e.g. `com.example.app`. |
@@ -166,14 +169,15 @@ Treo/AFK guide (Vietnamese): [docs/TREO_GUIDE.vi.md](docs/TREO_GUIDE.vi.md).
 | `nexus key <id> <keycode>` | Inject an Android key event (e.g. 4 = BACK, 3 = HOME). |
 | `nexus text <id> <text>` | Type text into the focused field. |
 | `nexus location <id> <lat> <lon>` | Set the GPS location of the instance. |
-| `nexus macro record <id>` | Start recording input events with real timing. |
+| `nexus macro record <id> [name]` | Start recording input events with real timing. |
 | `nexus macro stop <id> <name>` | Stop recording and save the macro under `<name>`. |
-| `nexus macro play <id> <name> [repeat]` | Play a macro back N times (default 1). |
-| `nexus image list` | List registered ISO images and which one is default. |
-| `nexus image import <iso-path>` | Register an ISO image and set it as the install source. |
-| `nexus image install-boot <id>` | Mark the instance to boot from the ISO once (Android-x86 install), next `start` performs it. |
-| `nexus events <id> [--tail N]` | Show the per-instance event log (starts, restarts, keep-alives, errors). |
-| `nexus keepalive <id>` | Inject one keep-alive input immediately. |
+| `nexus macro play <id> <name> [N]` | Play a macro back N times (default 1, or `--repeat N`; max 1000). |
+| `nexus image list [--json]` | List registered ISO images and which one is default. |
+| `nexus image import <iso-path>` | Register an ISO image (copied into `<data>/images/`) and set it as the default install source. |
+| `nexus image install-boot <id>` | Mark the instance to boot from the ISO once (Android-x86 install), next `start` performs it. Shorthand: `nexus install-boot <id>`. |
+| `nexus events <id> [N\|--tail N]` | Show the last N event-log lines (default 20, max 1000): starts, restarts, keep-alives, errors. |
+| `nexus keepalive <id>` | Inject one keep-alive input immediately (manual test). |
+| `nexus watch` | Run as the treo daemon: keeps a manager process alive so the watchdog (auto-restart, keep-alive, daily restart) keeps supervising until you press Ctrl+C. Exiting `watch` leaves instances running. |
 
 ## Treo (AFK) stability suite
 
@@ -189,9 +193,23 @@ idle-hour tasks, always-on apps. Enable it per instance with `nexus create ... -
 3. **Anti-idle keep-alive** — every `keep_alive_interval_sec` (default 60 s) a small input is
    injected via ADB so apps that pause on "no user input" keep running.
 4. **Daily restart** — at `daily_restart_hour` (e.g. 4 = 4 AM) the instance is cleanly restarted
-   to clear memory fragmentation; set to -1 to disable.
+   to clear memory fragmentation; set to -1 to disable. (DST-safe: the schedule follows the local
+   calendar date, so a daylight-saving jump cannot re-trigger or skip it.)
 5. **Event log** — every start, crash, restart, keep-alive and error is appended to the instance's
    `events.log`, viewable with `nexus events <id>`.
+
+**When does the watchdog actually run?** The watchdog is a thread inside a manager process, so
+supervision is active only while a manager is alive. For unattended overnight sessions leave a
+manager running for the whole time:
+
+```bash
+nexus watch     # treo daemon: supervises until Ctrl+C; instances keep running when it exits
+```
+
+Instances themselves are independent QEMU processes: if the manager (or the whole session) exits,
+the VMs keep running and the next manager start re-adopts them via their pidfiles — but crash
+auto-restart, keep-alive and the daily restart only fire while `nexus watch` (or another manager
+process) is alive.
 
 A practical, step-by-step guide (in Vietnamese, with recommended configs per instance count and
 RAM-saving tips) lives at [docs/TREO_GUIDE.vi.md](docs/TREO_GUIDE.vi.md).
@@ -235,6 +253,11 @@ RAM-saving tips) lives at [docs/TREO_GUIDE.vi.md](docs/TREO_GUIDE.vi.md).
 All network services bind to **127.0.0.1 only**. The manager never spawns a shell; QEMU, qemu-img
 and ADB are launched with explicit argv arrays.
 
+A fourth, optional frontend is the Electron dashboard in
+[source/ui/electron](source/ui/electron): it keeps no state of its own — every click spawns the
+same `nexus` CLI documented above, and `instances.json` remains the single source of truth. It
+is not part of the portable release archives.
+
 ## Data layout
 
 ```
@@ -246,22 +269,28 @@ Linux   : ~/.nexus-android
 |-- instances.json          # all instance configs, ports, counters (atomic writes)
 |-- instances.json.bak      # rotating backup
 |-- nexus.lock              # single-manager lockfile (contains holder pid)
-|-- images/                 # imported Android-x86 ISOs
+|-- images/                 # imported Android-x86 ISOs (copied on `image import`)
+|-- macros/                 # recorded macros (`.nxs`, shared across instances)
+|-- logs/                   # manager/adb output captures
 `-- instances/
     `-- 1/
         |-- disk.qcow2      # sparse qcow2 disk (provisioned by qemu-img)
-        |-- qemu.pid        # current/last QEMU process id
-        |-- events.log      # per-instance event log (nexus events 1)
-        |-- macros/         # recorded macros (JSON, real timing)
-        |-- screenshots/    # QMP screendump PNGs
+        |-- qemu.pid        # current/last QEMU process id (used for re-adoption)
         `-- logs/
+            |-- events.log  # per-instance event log (nexus events 1)
             `-- serial.log  # QEMU serial console output
 ```
+
+Screenshots are written where you ask: `nexus screenshot <id> out.png`, or
+`nexus_screenshot_<id>_<timestamp>.png` in the current directory by default — they are not stored
+under the data dir.
 
 ## Requirements
 
 - **OS**: Windows 10/11 64-bit or Linux x86-64 (macOS is not supported).
-- **QEMU** (`qemu-system-x86_64` + `qemu-img`) — external dependency, not bundled:
+- **QEMU** (`qemu-system-x86_64` + `qemu-img`) — external dependency, not bundled. QEMU 7.1 or
+  newer is required for PNG screenshots (`nexus screenshot` uses the QMP `screendump` PNG format;
+  older QEMU only writes PPM and the command will fail):
   - Windows: `choco install qemu` or installer from <https://qemu.weilnetz.de/w64/>; add
     `C:\Program Files\qemu` to `PATH`. For hardware acceleration enable the Windows feature
     "Windows Hypervisor Platform" (WHPX) — see

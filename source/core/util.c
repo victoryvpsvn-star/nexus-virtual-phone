@@ -246,6 +246,15 @@ int nx_name_valid(const char *name)
     if (!name) return -1;
     size_t n = strlen(name);
     if (n == 0 || n > NEXUS_MAX_NAME - 1) return -1;
+    /* First char must be alphanumeric (documented contract regex). This
+     * also rejects "." / ".." / ".hidden" / "-x" / "_x", which would
+     * escape or shadow the instance directory when joined into paths. */
+    {
+        char c0 = name[0];
+        if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') ||
+              (c0 >= '0' && c0 <= '9')))
+            return -1;
+    }
     for (size_t i = 0; i < n; i++) {
         char c = name[i];
         bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -452,6 +461,9 @@ int nx_copy_file(const char *src, const char *dst)
     while ((r = fread(buf, 1, sizeof(buf), in)) > 0) {
         if (fwrite(buf, 1, r, out) != r) { ok = 0; break; }
     }
+    /* A read error (not EOF) must not surface as success with a silently
+     * truncated destination: disk images are cloned through here. */
+    if (ferror(in)) ok = 0;
     fclose(in);
     fclose(out);
     return ok ? 0 : -1;
@@ -478,15 +490,26 @@ int nx_delete_file(const char *path)
 uint64_t nx_time_ms(void)
 {
 #ifdef _WIN32
-    static LARGE_INTEGER freq = {0};
-    static bool init = false;
-    if (!init) {
-        QueryPerformanceFrequency(&freq);
-        init = true;
+    /* QueryPerformanceFrequency is constant per boot; fetch it once. The
+     * CAS publish makes concurrent first calls safe (aligned 64-bit loads
+     * are atomic on all supported archs; only complete values are stored)
+     * and replaces the racy bool flag. */
+    static LARGE_INTEGER freq;
+    if (freq.QuadPart == 0) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        InterlockedCompareExchange64((volatile LONG64 *)&freq.QuadPart,
+                                     (LONG64)f.QuadPart, 0);
     }
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
-    return (uint64_t)((c.QuadPart * 1000) / freq.QuadPart);
+    /* (c.QuadPart * 1000) overflows 64-bit after days of uptime when QPC
+     * ticks at TSC/HPET frequency (~GHz); divide first so it never does. */
+    {
+        uint64_t q = (uint64_t)c.QuadPart;
+        uint64_t f = (uint64_t)freq.QuadPart;
+        return (q / f) * 1000ULL + ((q % f) * 1000ULL) / f;
+    }
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
