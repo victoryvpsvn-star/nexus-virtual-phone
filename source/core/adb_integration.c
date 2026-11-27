@@ -397,7 +397,7 @@ static int nx__spawn_capture(char *const argv[], char *out, int out_len,
      * even if a concurrently spawned sibling adb inherited this handle. */
     SECURITY_ATTRIBUTES sa;
     sa.nLength = (DWORD)sizeof(sa);
-    sa.lpSecurityAttributes = NULL;
+    sa.lpSecurityDescriptor = NULL;
     sa.bInheritHandle = TRUE;
     HANDLE hOut = CreateFileW(wtmp, GENERIC_WRITE,
                               FILE_SHARE_READ | FILE_SHARE_DELETE,

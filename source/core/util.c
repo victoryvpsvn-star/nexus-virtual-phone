@@ -54,7 +54,8 @@ int nx_util_init_data_dir(void)
                 return -1;
             nx_strlcat(local, "\\AppData\\Local", sizeof(local));
         }
-        snprintf(g_data_dir, sizeof(g_data_dir), "%s\\NexusAndroidEmulator", local);
+        nx_snfmt(g_data_dir, sizeof(g_data_dir), "%s\\NexusAndroidEmulator",
+                 local);
     }
 #else
     const char *home = getenv("HOME");

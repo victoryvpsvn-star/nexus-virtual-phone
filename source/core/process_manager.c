@@ -59,6 +59,9 @@
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
 #  include <psapi.h>
+#  ifndef ERROR_NO_BREAKAWAY
+#    define ERROR_NO_BREAKAWAY 0x217L  /* some MinGW-w64 headers lack it */
+#  endif
 #else
 #  include <unistd.h>
 #  include <signal.h>
@@ -527,7 +530,7 @@ int nx_proc_attach(uint64_t pid, NxProcess *out)
 #ifdef _WIN32
     if (pid > 0xFFFFFFFFULL)
         return -1;
-    HANDLE h = OpenProcessW(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
                             PROCESS_TERMINATE | PROCESS_SET_QUOTA |
                             PROCESS_VM_READ,
                             FALSE, (DWORD)pid);
@@ -689,7 +692,7 @@ int nx_proc_set_priority_low(const NxProcess *p, bool low)
     /* Attached processes are opened without PROCESS_SET_INFORMATION;
      * try a dedicated handle before giving up. */
     if (p->pid <= 0xFFFFFFFFULL) {
-        HANDLE h2 = OpenProcessW(PROCESS_SET_INFORMATION |
+        HANDLE h2 = OpenProcess(PROCESS_SET_INFORMATION |
                                  PROCESS_QUERY_LIMITED_INFORMATION,
                                  FALSE, (DWORD)p->pid);
         if (h2 != NULL) {
@@ -725,7 +728,7 @@ int nx_proc_trim_memory(const NxProcess *p)
     if (p->h_process != NULL && NX_PM_EmptyWorkingSet((HANDLE)p->h_process))
         return 0;
     if (p->pid <= 0xFFFFFFFFULL) {
-        HANDLE h = OpenProcessW(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION,
+        HANDLE h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION,
                                 FALSE, (DWORD)p->pid);
         if (h != NULL) {
             BOOL ok = NX_PM_EmptyWorkingSet(h);
