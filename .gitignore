@@ -1,0 +1,47 @@
+# Build directories
+build/
+build-*/
+dist/
+
+# CMake cache and generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+Makefile
+CMakeUserPresets.json
+
+# Compiled objects / intermediates
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dll
+*.exe
+*.tar.gz
+*.zip
+
+# Temp / editor files
+*.tmp
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Node tooling (docs helpers etc.)
+node_modules/
+package-lock.json
+
+# Runtime instance data (never commit user state)
+*.qcow2
+*.qcow2.*
+instances.json
+instances.json.bak
+nexus.lock
+*.pid
+events.log
+serial.log

@@ -1,0 +1,241 @@
+/*
+ * Nexus Android Emulator - Core Public API (v2.0.0)
+ * Ultra-lightweight, high-stability Android emulator manager on QEMU.
+ *
+ * Design principles (v2 rewrite):
+ *   - Single source of truth: the C engine owns instances.json on disk.
+ *   - No system()/popen anywhere: all child processes spawn via argv arrays.
+ *   - All network services (VNC/QMP/ADB forward) bind to 127.0.0.1 only.
+ *   - "Treo" (long-running AFK) is a first-class feature: watchdog thread,
+ *     crash auto-restart with backoff, anti-idle keep-alive, daily restart.
+ *   - Cross-platform: Windows (Win32/MinGW) + Linux (POSIX), C11, no deps.
+ *
+ * Copyright (c) 2026 Nexus Android Team - MIT License
+ */
+
+#ifndef NEXUS_CORE_H
+#define NEXUS_CORE_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <time.h>
+
+#ifdef _WIN32
+    #ifdef NEXUS_SHARED_BUILD
+        #ifdef NEXUS_BUILDING_CORE
+            #define NEXUS_API __declspec(dllexport)
+        #else
+            #define NEXUS_API __declspec(dllimport)
+        #endif
+    #else
+        /* Static core (default): no import/export decoration needed. */
+        #define NEXUS_API
+    #endif
+#else
+    #define NEXUS_API __attribute__((visibility("default")))
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Version                                                             */
+/* ------------------------------------------------------------------ */
+
+#define NEXUS_VERSION_MAJOR 2
+#define NEXUS_VERSION_MINOR 0
+#define NEXUS_VERSION_PATCH 0
+#define NEXUS_VERSION_STRING "2.0.0"
+#define NEXUS_APP_NAME       "Nexus Android Emulator"
+#define NEXUS_APP_SLUG       "nexus"
+
+/* ------------------------------------------------------------------ */
+/* Limits                                                              */
+/* ------------------------------------------------------------------ */
+
+#define NEXUS_MAX_INSTANCES        64
+#define NEXUS_MAX_NAME             64
+#define NEXUS_MAX_PATH             1024
+#define NEXUS_MAX_ERR              160
+#define NEXUS_ADB_PORT_BASE        5556   /* even numbers upward        */
+#define NEXUS_ADB_PORT_MAX         5750
+#define NEXUS_VNC_PORT_BASE        5901
+#define NEXUS_VNC_PORT_MAX         5999
+#define NEXUS_QMP_PORT_BASE        4444
+#define NEXUS_QMP_PORT_MAX         4544
+#define NEXUS_DEFAULT_RAM_MB       2048
+#define NEXUS_DEFAULT_CPUS         2
+#define NEXUS_DEFAULT_STORAGE_GB   16
+
+/* ------------------------------------------------------------------ */
+/* Enums                                                               */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    NEXUS_STATE_STOPPED = 0,
+    NEXUS_STATE_STARTING,
+    NEXUS_STATE_RUNNING,
+    NEXUS_STATE_PAUSED,
+    NEXUS_STATE_STOPPING,
+    NEXUS_STATE_ERROR,
+    NEXUS_STATE_RESTARTING
+} NexusInstanceState;
+
+typedef enum {
+    NEXUS_PROFILE_ECO = 0,       /* low priority, minimal cores          */
+    NEXUS_PROFILE_BALANCED,      /* default                              */
+    NEXUS_PROFILE_PERFORMANCE,   /* high priority, more cores            */
+    NEXUS_PROFILE_TREO           /* balanced + watchdog + keep-alive     */
+} NexusPerfProfile;
+
+/* ------------------------------------------------------------------ */
+/* Instance configuration (persisted)                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char     name[NEXUS_MAX_NAME];       /* validated charset            */
+    char     android_version[16];        /* "9.0", "11.0", ...           */
+    int      cpu_cores;                  /* 1..8                         */
+    int      ram_mb;                     /* 512..8192                    */
+    int      storage_gb;                 /* 4..128                       */
+    int      width, height;              /* resolution                   */
+    int      dpi;                        /* 120..640                     */
+    NexusPerfProfile profile;
+
+    /* booleans */
+    bool     headless;                   /* no VNC window (treo farms)   */
+    bool     enable_adb;                 /* ADB port forwarding          */
+    bool     treo_mode;                  /* master switch for stability  */
+    bool     auto_restart;               /* restart on crash (backoff)   */
+    bool     keep_alive;                 /* anti-idle input              */
+    bool     low_priority;               /* background priority          */
+
+    /* treo tuning */
+    int      keep_alive_interval_sec;    /* 10..3600, default 60         */
+    int      daily_restart_hour;         /* 0..23, -1 = disabled         */
+    int      max_restarts;               /* per-instance cap, 0=unlimited*/
+} NexusInstanceConfig;
+
+/* ------------------------------------------------------------------ */
+/* Instance runtime info                                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int                  id;             /* stable, persisted            */
+    NexusInstanceState   state;
+    NexusInstanceConfig  config;
+
+    uint64_t             pid;            /* QEMU process id              */
+    int                  adb_port;
+    int                  vnc_port;
+    int                  qmp_port;
+
+    /* live metrics (updated by watchdog) */
+    double               cpu_usage;      /* percent of one core*100 avg  */
+    uint64_t             ram_usage_mb;   /* QEMU process working set     */
+    uint64_t             uptime_seconds;
+    time_t               started_at;
+    int                  restart_count;
+    time_t               last_keep_alive;
+    time_t               next_restart_ok; /* backoff gate                 */
+    char                 last_error[NEXUS_MAX_ERR];
+} NexusInstanceInfo;
+
+/* ------------------------------------------------------------------ */
+/* Event log entry                                                     */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    NEXUS_LOG_DEBUG = 0,
+    NEXUS_LOG_INFO,
+    NEXUS_LOG_WARN,
+    NEXUS_LOG_ERROR
+} NexusLogLevel;
+
+typedef void (*NexusLogFn)(NexusLogLevel level, const char *msg);
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                           */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int         nexus_init(void);
+NEXUS_API void        nexus_shutdown(void);
+NEXUS_API const char *nexus_get_version(void);
+NEXUS_API const char *nexus_get_data_dir(void);   /* valid after init    */
+
+/* ------------------------------------------------------------------ */
+/* Instance management                                                 */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_create_instance(const NexusInstanceConfig *cfg);   /* returns id >=1, or -1 */
+NEXUS_API int nexus_delete_instance(int id);
+NEXUS_API int nexus_start_instance(int id);       /* returns 0 ok        */
+NEXUS_API int nexus_stop_instance(int id);        /* graceful            */
+NEXUS_API int nexus_force_stop_instance(int id);
+NEXUS_API int nexus_pause_instance(int id);       /* QMP stop            */
+NEXUS_API int nexus_resume_instance(int id);      /* QMP cont            */
+NEXUS_API int nexus_restart_instance(int id);
+NEXUS_API int nexus_clone_instance(int src_id, const char *new_name);
+NEXUS_API int nexus_set_config(int id, const NexusInstanceConfig *cfg);
+NEXUS_API int nexus_get_instance_info(int id, NexusInstanceInfo *out);
+NEXUS_API int nexus_list_instances(NexusInstanceInfo *out, int max);  /* count */
+NEXUS_API int nexus_instance_count(void);
+
+/* Batch operations (staggered to avoid I/O storms) */
+NEXUS_API int nexus_batch_start(int delay_ms_between);
+NEXUS_API int nexus_batch_stop(int force);
+
+/* Treo */
+NEXUS_API int nexus_set_treo_mode(int id, bool on);
+NEXUS_API int nexus_keep_alive_now(int id);      /* inject one anti-idle input */
+
+/* ------------------------------------------------------------------ */
+/* Images & disks                                                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char path[NEXUS_MAX_PATH];
+    char name[64];
+    uint64_t size_bytes;
+} NexusImageInfo;
+
+NEXUS_API int nexus_image_list(NexusImageInfo *out, int max);          /* count */
+NEXUS_API int nexus_image_set_default(const char *iso_path);
+NEXUS_API int nexus_image_prepare_disk(int id);   /* qemu-img create    */
+NEXUS_API int nexus_image_install_boot(int id);   /* next start = ISO install */
+
+/* ------------------------------------------------------------------ */
+/* Control & capture                                                   */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_screenshot(int id, const char *png_path);   /* QMP screendump */
+NEXUS_API int nexus_adb_command(int id, const char *args, char *out, int out_len);
+NEXUS_API int nexus_install_apk(int id, const char *apk_path);
+NEXUS_API int nexus_uninstall_app(int id, const char *package);
+
+/* Input injection (ADB-backed, real) */
+NEXUS_API int nexus_input_tap(int id, int x, int y);
+NEXUS_API int nexus_input_swipe(int id, int x1, int y1, int x2, int y2, int dur_ms);
+NEXUS_API int nexus_input_key(int id, int keycode);
+NEXUS_API int nexus_input_text(int id, const char *text);
+NEXUS_API int nexus_set_location(int id, double lat, double lon);
+
+/* ------------------------------------------------------------------ */
+/* Macros (record/playback with real timing)                           */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_macro_record_start(int id);
+NEXUS_API int nexus_macro_record_stop(int id, const char *save_name);
+NEXUS_API int nexus_macro_play(int id, const char *macro_name, int repeat);
+
+/* ------------------------------------------------------------------ */
+/* Logs & diagnostics                                                  */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int  nexus_read_events(int id, char *out, int out_len, int tail_lines);
+NEXUS_API void nexus_set_log_fn(NexusLogFn fn);
+NEXUS_API int  nexus_doctor(char *report, int report_len);  /* env check */
+
+/* Internal (used by watchdog + main): engine callbacks */
+typedef void (*NexusStateFn)(int id, NexusInstanceState state);
+NEXUS_API void nexus_set_state_fn(NexusStateFn fn);
+
+#endif /* NEXUS_CORE_H */

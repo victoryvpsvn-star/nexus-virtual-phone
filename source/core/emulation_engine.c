@@ -1,0 +1,1506 @@
+/*
+ * Nexus Android Emulator - Emulation Engine (public API orchestrator)
+ * Copyright (c) 2026 Nexus Android Team - MIT License
+ *
+ * Wires the internal modules together:
+ *   instance_store  -> persistence + port allocation + lockfile
+ *   qemu_launcher   -> argv building + disk provisioning
+ *   process_manager -> spawn / attach / terminate (no shells, ever)
+ *   qmp_client      -> control channel (pause/resume/powerdown/screenshot)
+ *   watchdog        -> treo supervision (crash restart, keep-alive, daily)
+ *   adb_integration -> input injection, APK install, macros
+ *
+ * Locking model:
+ *   g_lock protects store + runtime table. Engine may call
+ *   nx_watchdog_notify_* while holding g_lock (lock order engine ->
+ *   watchdog). The watchdog invokes engine callbacks WITHOUT holding its
+ *   own lock (see watchdog.c), so no lock inversion is possible.
+ */
+
+#include "nexus_core.h"
+#include "util.h"
+#include "process_manager.h"
+#include "qmp_client.h"
+#include "instance_store.h"
+#include "qemu_launcher.h"
+#include "watchdog.h"
+#include "adb_integration.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <strings.h>
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Forward declarations                                                */
+/* ------------------------------------------------------------------ */
+
+static int  stop_instance_internal(int id, bool force);
+static int  ensure_adb(int id);
+static int  input_port_for(int id, const char *macro_line, int *port_out);
+
+/* ------------------------------------------------------------------ */
+/* Runtime state                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int      id;                    /* 0 = free slot                     */
+    NexusInstanceState state;
+    uint64_t pid;                   /* QEMU pid (0 = not running)        */
+    NxProcess proc;                 /* valid only between spawn & detach */
+    bool     proc_handle_live;
+    time_t   started_at;
+    time_t   last_keep_alive;
+    char     last_error[NEXUS_MAX_ERR];
+    char     adb_serial[32];
+    bool     adb_ready;
+    int      restart_count;
+    double   cpu_usage;
+    uint64_t ram_usage_mb;
+} NxRuntime;
+
+static NxStore      g_store;
+static NxRuntime    g_runtime[NEXUS_MAX_INSTANCES];
+static bool         g_initialized = false;
+static NexusLogFn   g_log_fn;
+static NexusStateFn g_state_fn;
+static int          g_recording_id = 0;
+static uint64_t     g_rec_start_ms = 0;
+static uint64_t     g_last_trim_ms = 0;
+
+#ifdef _WIN32
+static CRITICAL_SECTION g_lock;
+static bool g_lock_created = false;
+#define LOCK_INIT() do { InitializeCriticalSection(&g_lock); \
+                         g_lock_created = true; } while (0)
+#define LOCK()   EnterCriticalSection(&g_lock)
+#define UNLOCK() LeaveCriticalSection(&g_lock)
+#else
+#include <pthread.h>
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK_INIT() do {} while (0)
+#define LOCK()   pthread_mutex_lock(&g_lock)
+#define UNLOCK() pthread_mutex_unlock(&g_lock)
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static void engine_log(NexusLogLevel lvl, const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (g_log_fn) {
+        g_log_fn(lvl, buf);
+    } else {
+        /* Default: stderr so stdout (JSON output) stays clean. */
+        fprintf(stderr, "[nexus] %s\n", buf);
+    }
+}
+
+static NxRuntime *rt_find(int id)
+{
+    for (int i = 0; i < NEXUS_MAX_INSTANCES; i++)
+        if (g_runtime[i].id == id)
+            return &g_runtime[i];
+    return NULL;
+}
+
+static NxRuntime *rt_alloc(int id)
+{
+    for (int i = 0; i < NEXUS_MAX_INSTANCES; i++) {
+        if (g_runtime[i].id == 0) {
+            memset(&g_runtime[i], 0, sizeof(NxRuntime));
+            g_runtime[i].id = id;
+            g_runtime[i].state = NEXUS_STATE_STOPPED;
+            return &g_runtime[i];
+        }
+    }
+    return NULL;
+}
+
+static void rt_release(NxRuntime *rt)
+{
+    if (rt->proc_handle_live)
+        nx_proc_close(&rt->proc);
+    rt->id = 0;
+}
+
+static void notify_state(int id, NexusInstanceState s)
+{
+    if (g_state_fn)
+        g_state_fn(id, s);
+}
+
+static void event_log_path(int id, char *out, int len)
+{
+    char ids[16];
+    nx_snfmt(ids, sizeof(ids), "%d", id);
+    nx_path_join3(out, len, nx_util_data_dir_raw(), "instances", ids);
+    nx_path_join(out, len, out, "logs");     /* reuse out as scratch */
+    nx_path_join(out, len, out, "events.log");
+}
+
+static void engine_event_log(int id, NexusLogLevel lvl, const char *msg)
+{
+    char path[NEXUS_MAX_PATH];
+    event_log_path(id, path, sizeof(path));
+
+    /* Ensure <data>/instances/<id>/logs exists (events are written before
+     * the first start provisions the directory). */
+    char dir[NEXUS_MAX_PATH];
+    nx_strlcpy(dir, path, sizeof(dir));
+    char *slash = strrchr(dir, '/');
+#ifdef _WIN32
+    char *bs = strrchr(dir, '\\');
+    if (bs && (!slash || bs > slash)) slash = bs;
+#endif
+    if (slash) {
+        *slash = '\0';
+        nx_mkdir_p(dir);
+    }
+
+    char line[640];
+    const char *tag = lvl == NEXUS_LOG_ERROR ? "ERROR" :
+                      lvl == NEXUS_LOG_WARN  ? "WARN " :
+                      lvl == NEXUS_LOG_INFO  ? "INFO " : "DEBUG";
+    nx_snfmt(line, sizeof(line), "%s %s", tag, msg);
+    nx_log_append(path, line);
+}
+
+static uint64_t read_pidfile(int id)
+{
+    NxLaunchPaths p;
+    if (nx_launch_paths(id, &p) != 0) return 0;
+    char buf[64];
+    long n = nx_read_file(p.pid_path, buf, sizeof(buf));
+    if (n <= 0) return 0;
+    uint64_t pid = strtoull(nx_trim(buf), NULL, 10);
+    return pid > 0 ? pid : 0;
+}
+
+static void write_pidfile(int id, uint64_t pid)
+{
+    NxLaunchPaths p;
+    if (nx_launch_paths(id, &p) != 0) return;
+    char buf[32];
+    nx_snfmt(buf, sizeof(buf), "%llu\n", (unsigned long long)pid);
+    FILE *f = fopen(p.pid_path, "wb");
+    if (f) { fputs(buf, f); fclose(f); }
+}
+
+/* Fill public info from store + runtime (metrics sampled live). */
+static void fill_info(const NxStoredInstance *st, NxRuntime *rt,
+                      NexusInstanceInfo *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->id = st->id;
+    out->config = st->config;
+    out->adb_port = st->adb_port;
+    out->vnc_port = st->vnc_port;
+    out->qmp_port = st->qmp_port;
+
+    if (rt && rt->pid > 0) {
+        /* Sample metrics through a temporary attach-by-pid view. */
+        NxProcess tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.pid = rt->pid;
+        double cpu = 0.0;
+        uint64_t ram = 0;
+        if (nx_proc_cpu_ram(&tmp, &cpu, &ram) == 0) {
+            rt->cpu_usage = cpu;
+            rt->ram_usage_mb = ram >> 20;
+        }
+        out->state = rt->state;
+        out->pid = rt->pid;
+        out->cpu_usage = rt->cpu_usage;
+        out->ram_usage_mb = rt->ram_usage_mb;
+        out->uptime_seconds = rt->started_at > 0
+                              ? (uint64_t)difftime(time(NULL), rt->started_at)
+                              : 0;
+        out->started_at = rt->started_at;
+        out->restart_count = rt->restart_count;
+        out->last_keep_alive = rt->last_keep_alive;
+        nx_strlcpy(out->last_error, rt->last_error,
+                   sizeof(out->last_error));
+    } else {
+        out->state = NEXUS_STATE_STOPPED;
+        out->restart_count = st->restart_count;
+    }
+}
+
+/* Periodic working-set trim for treo instances (called from list). */
+static void maybe_trim_all(void)
+{
+    uint64_t now = nx_time_ms();
+    if (g_last_trim_ms != 0 && now - g_last_trim_ms < 60000)
+        return;
+    g_last_trim_ms = now;
+
+    for (int i = 0; i < NEXUS_MAX_INSTANCES; i++) {
+        NxRuntime *rt = &g_runtime[i];
+        if (rt->id == 0 || rt->pid == 0)
+            continue;
+        LOCK();
+        int id = rt->id;
+        uint64_t pid = rt->pid;
+        UNLOCK();
+        NxStoredInstance *st = nx_store_find(&g_store, id);
+        if (st && (st->config.treo_mode || st->config.low_priority)) {
+            NxProcess h;
+            memset(&h, 0, sizeof(h));
+            h.pid = pid;
+            nx_proc_trim_memory(&h); /* attach-free on Linux no-op */
+        }
+    }
+}
+
+/* Recursive directory delete (guarded: only under data/instances). */
+static int delete_tree(const char *path)
+{
+#ifdef _WIN32
+    char pat[NEXUS_MAX_PATH];
+    nx_snfmt(pat, sizeof(pat), "%s\\*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(fd.cFileName, ".") == 0 ||
+                strcmp(fd.cFileName, "..") == 0)
+                continue;
+            char child[NEXUS_MAX_PATH];
+            nx_path_join(child, sizeof(child), path, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                delete_tree(child);
+            else
+                nx_delete_file(child);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    wchar_t w[NEXUS_MAX_PATH];
+    if (nx_utf8_to_utf16(path, w, NEXUS_MAX_PATH) < 0) return -1;
+    return RemoveDirectoryW(w) ? 0 : -1;
+#else
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+                continue;
+            char child[NEXUS_MAX_PATH];
+            nx_path_join(child, sizeof(child), path, e->d_name);
+            struct stat sb;
+            if (stat(child, &sb) == 0 && S_ISDIR(sb.st_mode))
+                delete_tree(child);
+            else
+                nx_delete_file(child);
+        }
+        closedir(d);
+    }
+    return remove(path) == 0 ? 0 : -1;
+#endif
+}
+
+static bool path_is_absolute(const char *p)
+{
+    if (!p || !p[0]) return false;
+#ifdef _WIN32
+    if (p[0] == '\\' || p[0] == '/') return true;
+    if (p[1] == ':' && p[2] != '\0') return true;
+    return false;
+#else
+    return p[0] == '/';
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* Watchdog bridge                                                     */
+/* ------------------------------------------------------------------ */
+
+static int wd_get_info(int id, NexusInstanceInfo *out)
+{
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    NxRuntime *rt = rt_find(id);
+    fill_info(st, rt, out);
+    UNLOCK();
+    return 0;
+}
+
+static int wd_restart(int id)
+{
+    engine_log(NEXUS_LOG_INFO, "watchdog: restarting instance %d", id);
+    engine_event_log(id, NEXUS_LOG_WARN, "crash detected - auto restarting");
+    return nexus_restart_instance(id);
+}
+
+static int wd_keep_alive(int id)
+{
+    return nexus_keep_alive_now(id);
+}
+
+static void wd_log_event(int id, NexusLogLevel lvl, const char *msg)
+{
+    engine_event_log(id, lvl, msg);
+}
+
+static NxWatchdogOps g_wd_ops = {
+    wd_get_info, wd_restart, wd_keep_alive, wd_log_event
+};
+
+/* ------------------------------------------------------------------ */
+/* Config sanitization                                                 */
+/* ------------------------------------------------------------------ */
+
+static void sanitize_config(NexusInstanceConfig *c)
+{
+    if (!c->name[0])
+        nx_strlcpy(c->name, "instance", sizeof(c->name));
+    if (c->cpu_cores < 1) c->cpu_cores = 1;
+    if (c->cpu_cores > 8) c->cpu_cores = 8;
+    if (c->ram_mb < 512) c->ram_mb = 512;
+    if (c->ram_mb > 8192) c->ram_mb = 8192;
+    if (c->storage_gb < 4) c->storage_gb = 4;
+    if (c->storage_gb > 128) c->storage_gb = 128;
+    if (c->width < 320) c->width = 320;
+    if (c->height < 240) c->height = 240;
+    if (c->dpi < 120) c->dpi = 120;
+    if (c->dpi > 640) c->dpi = 640;
+    if (c->keep_alive_interval_sec == 0)
+        c->keep_alive_interval_sec = 60;
+    if (c->keep_alive_interval_sec < 10) c->keep_alive_interval_sec = 10;
+    if (c->keep_alive_interval_sec > 3600) c->keep_alive_interval_sec = 3600;
+    if (c->daily_restart_hour < -1) c->daily_restart_hour = -1;
+    if (c->daily_restart_hour > 23) c->daily_restart_hour = -1;
+    if (c->max_restarts < 0) c->max_restarts = 0;
+    if (c->profile < 0 || c->profile > 3) c->profile = NEXUS_PROFILE_BALANCED;
+
+    /* Treo mode implies the stability suite. */
+    if (c->treo_mode) {
+        c->auto_restart = true;
+        if (c->max_restarts == 0) c->max_restarts = 10;
+    }
+    if (!c->android_version[0])
+        nx_strlcpy(c->android_version, "9.0", sizeof(c->android_version));
+}
+
+static int fail_start(NxRuntime *rt, int id, const char *msg)
+{
+    LOCK();
+    rt = rt ? rt : rt_find(id);
+    if (rt) {
+        nx_strlcpy(rt->last_error, msg, sizeof(rt->last_error));
+        rt->state = NEXUS_STATE_ERROR;
+    }
+    UNLOCK();
+    engine_event_log(id, NEXUS_LOG_ERROR, msg);
+    engine_log(NEXUS_LOG_ERROR, "start instance %d failed: %s", id, msg);
+    notify_state(id, NEXUS_STATE_ERROR);
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                           */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_init(void)
+{
+    if (g_initialized)
+        return 0;
+
+    LOCK_INIT();
+    LOCK();
+    memset(g_runtime, 0, sizeof(g_runtime));
+    UNLOCK();
+
+    if (nx_util_init_data_dir() != 0) {
+        engine_log(NEXUS_LOG_ERROR, "cannot create data directory");
+        return -1;
+    }
+
+    /* Single-manager lock (soft: warn, do not fail). */
+    if (nx_store_lock_acquire() != 0)
+        engine_log(NEXUS_LOG_WARN,
+                   "another Nexus manager appears to be running - "
+                   "concurrent writes to instances.json are unsafe");
+
+    nx_store_load(&g_store);
+    nx_adb_init();
+
+    /* Adopt instances whose QEMU survived a manager restart. */
+    for (int i = 0; i < g_store.count; i++) {
+        NxStoredInstance *st = &g_store.items[i];
+        NxRuntime *rt = rt_alloc(st->id);
+        if (!rt) break;
+        rt->restart_count = st->restart_count;
+
+        uint64_t pid = read_pidfile(st->id);
+        if (pid > 0) {
+            NxProcess probe;
+            memset(&probe, 0, sizeof(probe));
+            if (nx_proc_attach(pid, &probe) == 0) {
+                bool adopted = false;
+                NxQmp q;
+                if (nx_qmp_connect(st->qmp_port, 1500, &q) == 0) {
+                    char status[32] = {0};
+                    if (nx_qmp_query_status(&q, status, sizeof(status)) == 0 &&
+                        (strcmp(status, "running") == 0 ||
+                         strcmp(status, "paused") == 0))
+                        adopted = true;
+                    nx_qmp_close(&q);
+                }
+                if (adopted) {
+                    rt->pid = pid;
+                    rt->state = NEXUS_STATE_RUNNING;
+                    rt->started_at = time(NULL); /* best effort */
+                    nx_watchdog_notify_started(st->id, pid);
+                    engine_event_log(st->id, NEXUS_LOG_INFO,
+                                     "adopted running QEMU process");
+                } else {
+                    nx_proc_close(&probe);
+                }
+            }
+        }
+    }
+
+    nx_watchdog_start(&g_wd_ops);
+    g_initialized = true;
+    engine_log(NEXUS_LOG_INFO, "Nexus engine v%s ready (%d instances)",
+               NEXUS_VERSION_STRING, g_store.count);
+    return 0;
+}
+
+NEXUS_API void nexus_shutdown(void)
+{
+    if (!g_initialized)
+        return;
+
+    nx_watchdog_stop();
+
+    LOCK();
+    /*
+     * Detach from QEMU children: closing the handles (with the job
+     * kill-on-close limit defused by nx_proc_close) leaves instances
+     * running so a treo farm survives manager exit AND crash. They are
+     * re-adopted on the next nexus_init().
+     */
+    for (int i = 0; i < NEXUS_MAX_INSTANCES; i++) {
+        if (g_runtime[i].id != 0) {
+            if (g_runtime[i].proc_handle_live)
+                nx_proc_close(&g_runtime[i].proc);
+            g_runtime[i].id = 0;
+        }
+    }
+    g_initialized = false;
+    UNLOCK();
+
+    nx_store_lock_release();
+    engine_log(NEXUS_LOG_INFO, "Nexus engine shut down (instances detached)");
+}
+
+NEXUS_API const char *nexus_get_version(void)
+{
+    return NEXUS_VERSION_STRING;
+}
+
+NEXUS_API const char *nexus_get_data_dir(void)
+{
+    return nx_util_data_dir_raw();
+}
+
+/* ------------------------------------------------------------------ */
+/* Instance management                                                 */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_create_instance(const NexusInstanceConfig *cfg)
+{
+    if (!g_initialized || !cfg) return -1;
+    if (nx_name_valid(cfg->name) != 0) {
+        engine_log(NEXUS_LOG_ERROR, "invalid instance name '%s' "
+                   "(allowed: letters, digits, space, . _ -)", cfg->name);
+        return -1;
+    }
+    LOCK();
+    if (g_store.count >= NEXUS_MAX_INSTANCES) {
+        UNLOCK();
+        engine_log(NEXUS_LOG_ERROR, "instance limit reached (%d)",
+                   NEXUS_MAX_INSTANCES);
+        return -1;
+    }
+
+    int adb, vnc, qmp;
+    if (nx_store_alloc_ports(&g_store, &adb, &vnc, &qmp) != 0) {
+        UNLOCK();
+        engine_log(NEXUS_LOG_ERROR, "no free ports");
+        return -1;
+    }
+
+    NxStoredInstance *st = &g_store.items[g_store.count];
+    memset(st, 0, sizeof(*st));
+    st->id = g_store.next_id++;
+    st->config = *cfg;
+    sanitize_config(&st->config);
+    st->adb_port = adb;
+    st->vnc_port = vnc;
+    st->qmp_port = qmp;
+    st->install_pending = false;
+    g_store.count++;
+
+    if (nx_store_save(&g_store) != 0)
+        engine_log(NEXUS_LOG_WARN, "failed to persist instances.json");
+    int id = st->id;
+    char name[NEXUS_MAX_NAME];
+    nx_strlcpy(name, st->config.name, sizeof(name));
+    UNLOCK();
+
+    char msg[256];
+    nx_snfmt(msg, sizeof(msg), "created '%s' (adb %d, vnc %d, qmp %d)",
+             name, adb, vnc, qmp);
+    engine_event_log(id, NEXUS_LOG_INFO, msg);
+    engine_log(NEXUS_LOG_INFO, "created instance %d '%s'", id, name);
+    notify_state(id, NEXUS_STATE_STOPPED);
+    return id;
+}
+
+NEXUS_API int nexus_delete_instance(int id)
+{
+    if (!g_initialized) return -1;
+
+    LOCK();
+    bool exists = nx_store_find(&g_store, id) != NULL;
+    UNLOCK();
+    if (!exists) return -1;
+
+    /* Stop if running (graceful). */
+    stop_instance_internal(id, false);
+
+    /* Safety: only delete directories under <data>/instances. */
+    char base[NEXUS_MAX_PATH], ids[16], target[NEXUS_MAX_PATH];
+    nx_snfmt(ids, sizeof(ids), "%d", id);
+    nx_path_join3(base, sizeof(base), nx_util_data_dir_raw(), "instances", ids);
+    nx_path_join(target, sizeof(target), target, base); /* no-op copy */
+    nx_strlcpy(target, base, sizeof(target));
+
+    char inst_root[NEXUS_MAX_PATH];
+    nx_path_join(inst_root, sizeof(inst_root), nx_util_data_dir_raw(),
+                 "instances");
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (st) {
+        int idx = (int)(st - g_store.items);
+        for (int i = idx; i < g_store.count - 1; i++)
+            g_store.items[i] = g_store.items[i + 1];
+        g_store.count--;
+        nx_store_save(&g_store);
+    }
+    NxRuntime *rt = rt_find(id);
+    if (rt) rt_release(rt);
+    UNLOCK();
+
+    if (strncmp(target, inst_root, strlen(inst_root)) == 0)
+        delete_tree(target);
+
+    engine_log(NEXUS_LOG_INFO, "deleted instance %d", id);
+    return 0;
+}
+
+NEXUS_API int nexus_start_instance(int id)
+{
+    if (!g_initialized) return -1;
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+
+    NxRuntime *rt = rt_find(id);
+    if (!rt) {
+        rt = rt_alloc(id);
+        if (!rt) { UNLOCK(); return -1; }
+    }
+    if (rt->pid > 0) { UNLOCK(); return 0; }  /* already running */
+
+    NexusInstanceConfig cfg = st->config;
+    int adb_port = st->adb_port, vnc_port = st->vnc_port,
+        qmp_port = st->qmp_port;
+    bool install_boot = st->install_pending;
+    char iso_rel[NEXUS_MAX_PATH];
+    nx_strlcpy(iso_rel, g_store.default_iso, sizeof(iso_rel));
+    rt->state = NEXUS_STATE_STARTING;
+    UNLOCK();
+    notify_state(id, NEXUS_STATE_STARTING);
+
+    NxLaunchPaths paths;
+    if (nx_launch_paths(id, &paths) != 0)
+        return fail_start(rt, id, "cannot resolve instance paths");
+
+    if (nx_launch_provision(&paths, &cfg) != 0)
+        return fail_start(rt, id,
+            "disk provisioning failed - QEMU/qemu-img missing. "
+            "Install QEMU or set NEXUS_TOOLS_DIR.");
+
+    char iso_path[NEXUS_MAX_PATH] = "";
+    if (install_boot) {
+        if (!iso_rel[0])
+            return fail_start(rt, id,
+                "install pending but no ISO imported. Run: "
+                "nexus image import <android-x86.iso>");
+        if (path_is_absolute(iso_rel))
+            nx_strlcpy(iso_path, iso_rel, sizeof(iso_path));
+        else
+            nx_path_join(iso_path, sizeof(iso_path),
+                         nx_util_data_dir_raw(), iso_rel);
+    }
+
+    char mac[8] = {0};
+    char **argv = nx_launch_build_argv(&paths, &cfg, adb_port, vnc_port,
+                                       qmp_port, install_boot,
+                                       install_boot ? iso_path : "", mac);
+    if (!argv)
+        return fail_start(rt, id, "failed to build QEMU command line");
+
+    int flags = NX_SPAWN_DETACHED;
+    if (cfg.low_priority || cfg.profile == NEXUS_PROFILE_ECO)
+        flags |= NX_SPAWN_LOW_PRIORITY;
+
+    NxProcess proc;
+    memset(&proc, 0, sizeof(proc));
+    const char *exe = paths.qemu_exe[0] ? paths.qemu_exe
+                                        : "qemu-system-x86_64";
+    int rc = nx_proc_spawn(exe, argv, flags, &proc);
+    nx_launch_free_argv(argv);
+    if (rc != 0)
+        return fail_start(rt, id,
+            "QEMU not found or failed to start. Install QEMU and make sure "
+            "qemu-system-x86_64 is reachable (PATH or NEXUS_TOOLS_DIR).");
+
+    LOCK();
+    rt->proc = proc;
+    rt->proc_handle_live = true;
+    rt->pid = proc.pid;
+    rt->started_at = time(NULL);
+    rt->adb_ready = false;
+    rt->adb_serial[0] = '\0';
+    rt->last_error[0] = '\0';
+    UNLOCK();
+    write_pidfile(id, proc.pid);
+
+    /* Wait for QMP to answer (VM still booting is fine). */
+    bool qmp_up = false;
+    for (int i = 0; i < 30 && !qmp_up; i++) {
+        NxQmp q;
+        if (nx_qmp_connect(qmp_port, 500, &q) == 0) {
+            nx_qmp_close(&q);
+            qmp_up = true;
+            break;
+        }
+        LOCK();
+        bool alive = rt->proc_handle_live && nx_proc_alive(&rt->proc) == 1;
+        UNLOCK();
+        if (!alive) {
+            LOCK();
+            if (rt->proc_handle_live) {
+                nx_proc_close(&rt->proc);
+                rt->proc_handle_live = false;
+            }
+            rt->pid = 0;
+            UNLOCK();
+            return fail_start(rt, id,
+                "QEMU exited during startup - check instances/<id>/logs/"
+                "serial.log and run 'nexus doctor'");
+        }
+#ifdef _WIN32
+        Sleep(500);
+#else
+        usleep(500 * 1000);
+#endif
+    }
+
+    /*
+     * Treo-critical: detach from the child now. nx_proc_close defuses the
+     * job kill-on-close limit, so the instance keeps running even if the
+     * manager exits or crashes; the next manager run re-adopts it.
+     */
+    LOCK();
+    if (rt->proc_handle_live) {
+        nx_proc_close(&rt->proc);
+        rt->proc_handle_live = false;
+    }
+    rt->state = NEXUS_STATE_RUNNING;
+    UNLOCK();
+    notify_state(id, NEXUS_STATE_RUNNING);
+
+    if (!qmp_up)
+        engine_event_log(id, NEXUS_LOG_WARN,
+                         "started but QMP not answering within 15s");
+
+    if (cfg.enable_adb) {
+        char serial[32];
+        if (nx_adb_connect(adb_port, serial, sizeof(serial)) == 0) {
+            LOCK();
+            nx_strlcpy(rt->adb_serial, serial, sizeof(rt->adb_serial));
+            rt->adb_ready = true;
+            UNLOCK();
+        }
+    }
+
+    if (install_boot) {
+        LOCK();
+        NxStoredInstance *st2 = nx_store_find(&g_store, id);
+        if (st2) {
+            st2->install_pending = false;
+            nx_store_save(&g_store);
+        }
+        UNLOCK();
+        engine_event_log(id, NEXUS_LOG_INFO, "install boot started from ISO");
+    }
+
+    LOCK();
+    uint64_t started_pid = rt->pid;
+    UNLOCK();
+    nx_watchdog_notify_started(id, started_pid);
+    engine_event_log(id, NEXUS_LOG_INFO, "instance started");
+    return 0;
+}
+
+static int stop_instance_internal(int id, bool force)
+{
+    if (!g_initialized) return -1;
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || rt->pid == 0) { UNLOCK(); return 0; }
+    rt->state = NEXUS_STATE_STOPPING;
+    uint64_t pid = rt->pid;
+    int qmp_port = st->qmp_port;
+    UNLOCK();
+    notify_state(id, NEXUS_STATE_STOPPING);
+
+    /* Graceful: ACPI powerdown via QMP first. */
+    if (!force) {
+        NxQmp q;
+        if (nx_qmp_connect(qmp_port, 1500, &q) == 0) {
+            nx_qmp_powerdown(&q);
+            nx_qmp_close(&q);
+        }
+    }
+
+    /* Wait for exit, then enforce. */
+    NxProcess h;
+    memset(&h, 0, sizeof(h));
+    if (nx_proc_attach(pid, &h) == 0) {
+        int grace = force ? 1000 : 8000;
+        if (nx_proc_wait(&h, grace) != 1)
+            nx_proc_terminate(&h, 3000);
+        nx_proc_close(&h);
+    }
+
+    LOCK();
+    rt->pid = 0;
+    rt->started_at = 0;
+    rt->cpu_usage = 0;
+    rt->ram_usage_mb = 0;
+    rt->adb_ready = false;
+    rt->adb_serial[0] = '\0';
+    rt->state = NEXUS_STATE_STOPPED;
+    st->restart_count = rt->restart_count;
+    nx_store_save(&g_store);
+    UNLOCK();
+
+    nx_watchdog_notify_stopped(id);
+    notify_state(id, NEXUS_STATE_STOPPED);
+    engine_event_log(id, NEXUS_LOG_INFO,
+                     force ? "force stopped" : "stopped");
+    return 0;
+}
+
+NEXUS_API int nexus_stop_instance(int id)
+{
+    return stop_instance_internal(id, false);
+}
+
+NEXUS_API int nexus_force_stop_instance(int id)
+{
+    return stop_instance_internal(id, true);
+}
+
+NEXUS_API int nexus_pause_instance(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || rt->pid == 0) { UNLOCK(); return -1; }
+    int port = st->qmp_port;
+    UNLOCK();
+
+    NxQmp q;
+    if (nx_qmp_connect(port, 1500, &q) != 0)
+        return -1;
+    int rc = nx_qmp_stop(&q);
+    nx_qmp_close(&q);
+    if (rc == 0) {
+        LOCK(); rt->state = NEXUS_STATE_PAUSED; UNLOCK();
+        notify_state(id, NEXUS_STATE_PAUSED);
+        engine_event_log(id, NEXUS_LOG_INFO, "paused (QMP stop)");
+    }
+    return rc;
+}
+
+NEXUS_API int nexus_resume_instance(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || rt->pid == 0) { UNLOCK(); return -1; }
+    int port = st->qmp_port;
+    UNLOCK();
+
+    NxQmp q;
+    if (nx_qmp_connect(port, 1500, &q) != 0)
+        return -1;
+    int rc = nx_qmp_cont(&q);
+    nx_qmp_close(&q);
+    if (rc == 0) {
+        LOCK(); rt->state = NEXUS_STATE_RUNNING; UNLOCK();
+        notify_state(id, NEXUS_STATE_RUNNING);
+        engine_event_log(id, NEXUS_LOG_INFO, "resumed (QMP cont)");
+    }
+    return rc;
+}
+
+NEXUS_API int nexus_restart_instance(int id)
+{
+    if (!g_initialized) return -1;
+
+    LOCK();
+    NxRuntime *rt = rt_find(id);
+    bool was_running = rt && rt->pid > 0;
+    if (rt) rt->restart_count++;
+    UNLOCK();
+
+    if (was_running)
+        stop_instance_internal(id, false);
+
+#ifdef _WIN32
+    Sleep(700);
+#else
+    usleep(700 * 1000);
+#endif
+    int rc = nexus_start_instance(id);
+    if (rc == 0) {
+        LOCK();
+        NxStoredInstance *st = nx_store_find(&g_store, id);
+        NxRuntime *rt2 = rt_find(id);
+        if (st && rt2) {
+            st->restart_count = rt2->restart_count;
+            nx_store_save(&g_store);
+        }
+        UNLOCK();
+    }
+    return rc;
+}
+
+NEXUS_API int nexus_clone_instance(int src_id, const char *new_name)
+{
+    if (!g_initialized || !new_name) return -1;
+    if (nx_name_valid(new_name) != 0) return -1;
+
+    LOCK();
+    NxStoredInstance *src = nx_store_find(&g_store, src_id);
+    if (!src) { UNLOCK(); return -1; }
+    NexusInstanceConfig cfg = src->config;
+    nx_strlcpy(cfg.name, new_name, sizeof(cfg.name));
+    UNLOCK();
+
+    int id = nexus_create_instance(&cfg);
+    if (id < 0) return -1;
+
+    /* Copy the disk so the clone boots the same system. */
+    NxLaunchPaths sp, dp;
+    if (nx_launch_paths(src_id, &sp) == 0 && nx_launch_paths(id, &dp) == 0 &&
+        nx_file_exists(sp.disk_path)) {
+        if (nx_copy_file(sp.disk_path, dp.disk_path) == 0) {
+            LOCK();
+            NxStoredInstance *ns = nx_store_find(&g_store, id);
+            if (ns) {
+                ns->install_pending = false;
+                nx_store_save(&g_store);
+            }
+            UNLOCK();
+            engine_event_log(id, NEXUS_LOG_INFO, "disk cloned from parent");
+        }
+    }
+    engine_event_log(id, NEXUS_LOG_INFO, "cloned from instance");
+    return id;
+}
+
+NEXUS_API int nexus_set_config(int id, const NexusInstanceConfig *cfg)
+{
+    if (!g_initialized || !cfg) return -1;
+    if (nx_name_valid(cfg->name) != 0) return -1;
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    st->config = *cfg;
+    sanitize_config(&st->config);
+    nx_store_save(&g_store);
+    UNLOCK();
+
+    /* Apply live priority if running. */
+    NxRuntime *rt = rt_find(id);
+    if (rt && rt->pid > 0) {
+        NxProcess h;
+        memset(&h, 0, sizeof(h));
+        if (nx_proc_attach(rt->pid, &h) == 0) {
+            nx_proc_set_priority_low(&h, cfg->low_priority);
+            nx_proc_close(&h);
+        }
+    }
+    engine_event_log(id, NEXUS_LOG_INFO, "config updated");
+    return 0;
+}
+
+NEXUS_API int nexus_get_instance_info(int id, NexusInstanceInfo *out)
+{
+    if (!g_initialized || !out) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    NxRuntime *rt = rt_find(id);
+    fill_info(st, rt, out);
+    UNLOCK();
+    return 0;
+}
+
+NEXUS_API int nexus_list_instances(NexusInstanceInfo *out, int max)
+{
+    if (!g_initialized || !out || max <= 0) return -1;
+
+    LOCK();
+    int count = 0;
+    for (int i = 0; i < g_store.count && count < max; i++) {
+        NxRuntime *rt = rt_find(g_store.items[i].id);
+        fill_info(&g_store.items[i], rt, &out[count]);
+        count++;
+    }
+    UNLOCK();
+
+    maybe_trim_all();
+    return count;
+}
+
+NEXUS_API int nexus_instance_count(void)
+{
+    return g_initialized ? g_store.count : 0;
+}
+
+NEXUS_API int nexus_batch_start(int delay_ms_between)
+{
+    if (!g_initialized) return -1;
+    NexusInstanceInfo all[NEXUS_MAX_INSTANCES];
+    int n = nexus_list_instances(all, NEXUS_MAX_INSTANCES);
+    int started = 0;
+    for (int i = 0; i < n; i++) {
+        if (all[i].state == NEXUS_STATE_STOPPED) {
+            if (nexus_start_instance(all[i].id) == 0)
+                started++;
+            if (delay_ms_between > 0 && i + 1 < n) {
+#ifdef _WIN32
+                Sleep(delay_ms_between);
+#else
+                usleep((unsigned)(delay_ms_between * 1000));
+#endif
+            }
+        }
+    }
+    engine_log(NEXUS_LOG_INFO, "batch start: %d instance(s) started", started);
+    return started;
+}
+
+NEXUS_API int nexus_batch_stop(int force)
+{
+    if (!g_initialized) return -1;
+    NexusInstanceInfo all[NEXUS_MAX_INSTANCES];
+    int n = nexus_list_instances(all, NEXUS_MAX_INSTANCES);
+    int stopped = 0;
+    for (int i = 0; i < n; i++) {
+        if (all[i].state == NEXUS_STATE_RUNNING ||
+            all[i].state == NEXUS_STATE_PAUSED) {
+            if (stop_instance_internal(all[i].id, force) == 0)
+                stopped++;
+        }
+    }
+    engine_log(NEXUS_LOG_INFO, "batch stop: %d instance(s) stopped", stopped);
+    return stopped;
+}
+
+NEXUS_API int nexus_set_treo_mode(int id, bool on)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    st->config.treo_mode = on;
+    if (on) {
+        st->config.auto_restart = true;
+        st->config.keep_alive = true;
+        st->config.low_priority = true;
+        if (st->config.max_restarts == 0) st->config.max_restarts = 10;
+    }
+    sanitize_config(&st->config);
+    nx_store_save(&g_store);
+    UNLOCK();
+    engine_event_log(id, NEXUS_LOG_INFO,
+                     on ? "treo mode ON" : "treo mode OFF");
+    return 0;
+}
+
+NEXUS_API int nexus_keep_alive_now(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+        UNLOCK();
+        return -1;
+    }
+    int port = st->adb_port;
+    UNLOCK();
+
+    if (ensure_adb(id) != 0) return -1;
+    int rc = nx_input_keep_alive(port, 0);
+
+    LOCK();
+    rt = rt_find(id);
+    if (rt) rt->last_keep_alive = time(NULL);
+    UNLOCK();
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Images & disks                                                      */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_image_list(NexusImageInfo *out, int max)
+{
+    if (!g_initialized || !out || max <= 0) return -1;
+    char dir[NEXUS_MAX_PATH];
+    nx_path_join(dir, sizeof(dir), nx_util_data_dir_raw(), "images");
+    int count = 0;
+
+#ifdef _WIN32
+    char pattern[NEXUS_MAX_PATH];
+    nx_snfmt(pattern, sizeof(pattern), "%s\\*.iso", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (count >= max) break;
+            nx_path_join(out[count].path, NEXUS_MAX_PATH, dir, fd.cFileName);
+            nx_strlcpy(out[count].name, fd.cFileName, sizeof(out[0].name));
+            out[count].size_bytes =
+                ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            count++;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && count < max) {
+            size_t n = strlen(e->d_name);
+            if (n < 4 || strcasecmp(e->d_name + n - 4, ".iso") != 0)
+                continue;
+            nx_path_join(out[count].path, NEXUS_MAX_PATH, dir, e->d_name);
+            nx_strlcpy(out[count].name, e->d_name, sizeof(out[0].name));
+            struct stat sb;
+            out[count].size_bytes = stat(out[count].path, &sb) == 0
+                                    ? (uint64_t)sb.st_size : 0;
+            count++;
+        }
+        closedir(d);
+    }
+#endif
+    return count;
+}
+
+NEXUS_API int nexus_image_set_default(const char *iso_path)
+{
+    if (!g_initialized || !iso_path || !nx_file_exists(iso_path))
+        return -1;
+
+    /* Copy into the managed images dir when imported from elsewhere. */
+    char dir[NEXUS_MAX_PATH];
+    nx_path_join(dir, sizeof(dir), nx_util_data_dir_raw(), "images");
+
+    const char *base = strrchr(iso_path, '/');
+#ifdef _WIN32
+    const char *bs = strrchr(iso_path, '\\');
+    if (bs && (!base || bs > base)) base = bs;
+#endif
+    base = base ? base + 1 : iso_path;
+
+    char rel[NEXUS_MAX_PATH];
+    nx_path_join(rel, sizeof(rel), "images", base);
+    char dest[NEXUS_MAX_PATH];
+    nx_path_join(dest, sizeof(dest), nx_util_data_dir_raw(), rel);
+
+    if (strcmp(iso_path, dest) != 0 && strcmp(iso_path, rel) != 0 &&
+        !nx_file_exists(dest)) {
+        if (nx_copy_file(iso_path, dest) != 0) {
+            engine_log(NEXUS_LOG_ERROR, "failed to copy ISO into images dir");
+            return -1;
+        }
+    }
+
+    LOCK();
+    nx_strlcpy(g_store.default_iso, rel, sizeof(g_store.default_iso));
+    nx_store_save(&g_store);
+    UNLOCK();
+    engine_log(NEXUS_LOG_INFO, "default ISO set: %s", rel);
+    return 0;
+}
+
+NEXUS_API int nexus_image_prepare_disk(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    NexusInstanceConfig cfg = st->config;
+    UNLOCK();
+
+    NxLaunchPaths p;
+    if (nx_launch_paths(id, &p) != 0) return -1;
+    return nx_launch_provision(&p, &cfg);
+}
+
+NEXUS_API int nexus_image_install_boot(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    st->install_pending = true;
+    nx_store_save(&g_store);
+    UNLOCK();
+    engine_event_log(id, NEXUS_LOG_INFO,
+                     "install boot armed (next start boots from ISO)");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Control & capture                                                   */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_screenshot(int id, const char *png_path)
+{
+    if (!g_initialized || !png_path) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    int port = st->qmp_port;
+    UNLOCK();
+
+    NxQmp q;
+    if (nx_qmp_connect(port, 2000, &q) != 0)
+        return -1;
+    int rc = nx_qmp_screendump(&q, png_path, true);
+    nx_qmp_close(&q);
+    if (rc == -2)
+        engine_log(NEXUS_LOG_ERROR,
+                   "QMP rejected PNG screendump (needs QEMU >= 7.1)");
+    return rc;
+}
+
+/* Ensure ADB connection for an instance; caches serial in runtime. */
+static int ensure_adb(int id)
+{
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+        UNLOCK();
+        return -1;
+    }
+    if (rt->adb_ready) { UNLOCK(); return 0; }
+    int port = st->adb_port;
+    UNLOCK();
+
+    char serial[32];
+    if (nx_adb_connect(port, serial, sizeof(serial)) != 0)
+        return -1;
+
+    LOCK();
+    rt = rt_find(id);
+    if (rt && rt->pid > 0) {
+        nx_strlcpy(rt->adb_serial, serial, sizeof(rt->adb_serial));
+        rt->adb_ready = true;
+    }
+    UNLOCK();
+    return 0;
+}
+
+NEXUS_API int nexus_adb_command(int id, const char *args, char *out,
+                                int out_len)
+{
+    if (!g_initialized || !args) return -1;
+    if (ensure_adb(id) != 0) return -1;
+
+    LOCK();
+    NxRuntime *rt = rt_find(id);
+    if (!rt || !rt->adb_ready) { UNLOCK(); return -1; }
+    char serial[32];
+    nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
+    UNLOCK();
+
+    /* Tokenize on spaces (documented limitation). */
+    static char buf[2048]; /* engine entry points are CLI/GUI serialized */
+    char *tokens[40];
+    int ntok = 0;
+    nx_strlcpy(buf, args, sizeof(buf));
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, " \t", &save); tok && ntok < 39;
+         tok = strtok_r(NULL, " \t", &save))
+        tokens[ntok++] = tok;
+    if (ntok == 0) return -1;
+    tokens[ntok] = NULL;
+
+    return nx_adb_run(serial, tokens, out, out_len, 15000);
+}
+
+NEXUS_API int nexus_install_apk(int id, const char *apk_path)
+{
+    if (!g_initialized || !apk_path || !nx_file_exists(apk_path))
+        return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    int port = st->adb_port;
+    UNLOCK();
+
+    if (ensure_adb(id) != 0) return -1;
+    return nx_adb_install(port, apk_path, 60000);
+}
+
+NEXUS_API int nexus_uninstall_app(int id, const char *package)
+{
+    if (!g_initialized || !package) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    int port = st->adb_port;
+    UNLOCK();
+
+    if (ensure_adb(id) != 0) return -1;
+    return nx_adb_uninstall(port, package);
+}
+
+/* ------------------------------------------------------------------ */
+/* Input injection (ADB-backed, macro-aware)                          */
+/* ------------------------------------------------------------------ */
+
+/* Resolve adb port for a RUNNING instance; append macro line if recording */
+static int input_port_for(int id, const char *macro_line, int *port_out)
+{
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+        UNLOCK();
+        return -1;
+    }
+    *port_out = st->adb_port;
+    bool rec = (g_recording_id == id);
+    uint64_t now_ms = nx_time_ms();
+    UNLOCK();
+
+    if (rec && macro_line) {
+        char line[320];
+        uint64_t delta = now_ms > g_rec_start_ms
+                         ? now_ms - g_rec_start_ms : 0;
+        nx_snfmt(line, sizeof(line), "%llu %s",
+                 (unsigned long long)delta, macro_line);
+        nx_macro_save_event(*port_out, line);
+    }
+    return 0;
+}
+
+NEXUS_API int nexus_input_tap(int id, int x, int y)
+{
+    int port;
+    char ml[64];
+    nx_snfmt(ml, sizeof(ml), "tap %d %d", x, y);
+    if (input_port_for(id, ml, &port) != 0) return -1;
+    if (ensure_adb(id) != 0) return -1;
+    return nx_input_tap_port(port, x, y);
+}
+
+NEXUS_API int nexus_input_swipe(int id, int x1, int y1, int x2, int y2,
+                                int dur_ms)
+{
+    int port;
+    char ml[96];
+    nx_snfmt(ml, sizeof(ml), "swipe %d %d %d %d %d", x1, y1, x2, y2, dur_ms);
+    if (input_port_for(id, ml, &port) != 0) return -1;
+    if (ensure_adb(id) != 0) return -1;
+    return nx_input_swipe_port(port, x1, y1, x2, y2, dur_ms);
+}
+
+NEXUS_API int nexus_input_key(int id, int keycode)
+{
+    int port;
+    char ml[48];
+    nx_snfmt(ml, sizeof(ml), "key %d", keycode);
+    if (input_port_for(id, ml, &port) != 0) return -1;
+    if (ensure_adb(id) != 0) return -1;
+    return nx_input_key_port(port, keycode);
+}
+
+NEXUS_API int nexus_input_text(int id, const char *text)
+{
+    if (!text) return -1;
+    int port;
+    char ml[1100];
+    nx_snfmt(ml, sizeof(ml), "text %s", text);
+    if (input_port_for(id, ml, &port) != 0) return -1;
+    if (ensure_adb(id) != 0) return -1;
+    return nx_input_text_port(port, text);
+}
+
+NEXUS_API int nexus_set_location(int id, double lat, double lon)
+{
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    int port = st->adb_port;
+    UNLOCK();
+    if (ensure_adb(id) != 0) return -1;
+    return nx_adb_set_location(port, lat, lon);
+}
+
+/* ------------------------------------------------------------------ */
+/* Macros                                                              */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_macro_record_start(int id)
+{
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+        UNLOCK();
+        return -1;
+    }
+    int port = st->adb_port;
+    UNLOCK();
+
+    g_recording_id = id;
+    g_rec_start_ms = nx_time_ms();
+    return nx_macro_save_start(port);
+}
+
+NEXUS_API int nexus_macro_record_stop(int id, const char *save_name)
+{
+    if (g_recording_id != id) return -1;
+    g_recording_id = 0;
+    return nx_macro_record_stop(save_name);
+}
+
+NEXUS_API int nexus_macro_play(int id, const char *macro_name, int repeat)
+{
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+        UNLOCK();
+        return -1;
+    }
+    int port = st->adb_port;
+    UNLOCK();
+    if (ensure_adb(id) != 0) return -1;
+    return nx_macro_play(port, macro_name, repeat);
+}
+
+/* ------------------------------------------------------------------ */
+/* Logs & diagnostics                                                  */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_read_events(int id, char *out, int out_len, int tail_lines)
+{
+    if (!out || out_len <= 0) return -1;
+    out[0] = '\0';
+    if (tail_lines <= 0) tail_lines = 20;
+    char path[NEXUS_MAX_PATH];
+    event_log_path(id, path, sizeof(path));
+
+    static char big[512 * 1024];
+    long n = nx_read_file(path, big, sizeof(big));
+    if (n <= 0) return 0; /* no events yet is success, empty output */
+
+    /* Walk backwards to find the start of the last N lines. */
+    int lines = 0;
+    long start = 0;
+    for (long i = n - 1; i >= 0; i--) {
+        if (big[i] == '\n') {
+            lines++;
+            if (lines >= tail_lines) { start = i + 1; break; }
+        }
+        if (i == 0) start = 0;
+    }
+    long len = n - start;
+    if (len >= out_len) len = out_len - 1;
+    memcpy(out, big + start, (size_t)len);
+    out[len] = '\0';
+    return 0;
+}
+
+NEXUS_API void nexus_set_log_fn(NexusLogFn fn) { g_log_fn = fn; }
+NEXUS_API void nexus_set_state_fn(NexusStateFn fn) { g_state_fn = fn; }
+
+NEXUS_API int nexus_doctor(char *report, int report_len)
+{
+    if (!report || report_len <= 0) return -1;
+    int mask = nx_launch_doctor(report, report_len);
+
+    char adb_exe[NEXUS_MAX_PATH];
+    bool adb_ok = nx_adb_available(adb_exe, sizeof(adb_exe));
+
+    char tail[640];
+    nx_snfmt(tail, sizeof(tail),
+             "  [%s] adb             : %s\r\n"
+             "  [OK ] data directory : %s\r\n"
+             "  instances stored     : %d\r\n"
+             "  default ISO          : %s\r\n"
+             "  manager version      : v%s\r\n",
+             adb_ok ? "OK " : "X  ",
+             adb_ok ? adb_exe : "not found (install platform-tools)",
+             nx_util_data_dir_raw(),
+             g_initialized ? g_store.count : 0,
+             g_store.default_iso[0] ? g_store.default_iso
+                                    : "(none - run: nexus image import)",
+             NEXUS_VERSION_STRING);
+    nx_strlcat(report, tail, (size_t)report_len);
+    if (adb_ok) mask |= 0x4;
+    return mask;
+}

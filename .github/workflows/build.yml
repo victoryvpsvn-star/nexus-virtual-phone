@@ -1,0 +1,127 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ---------------------------------------------------------------- #
+  # Linux: native build + self-tests                                 #
+  # ---------------------------------------------------------------- #
+  build-linux:
+    name: Build & test (Linux x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake build-essential
+
+      - name: Configure (Release)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run self-tests
+        run: ./build/nexus_tests
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-linux
+          if-no-files-found: error
+          path: |
+            build/nexus
+            build/nexus-gui
+            build/nexus_tests
+
+  # ---------------------------------------------------------------- #
+  # Windows: cross-compile with MinGW-w64                            #
+  # ---------------------------------------------------------------- #
+  build-windows:
+    name: Cross-compile (Windows x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake mingw-w64
+
+      - name: Configure (MinGW-w64)
+        run: |
+          cmake -S . -B build-windows \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc
+
+      - name: Build
+        run: cmake --build build-windows --parallel
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-windows
+          if-no-files-found: error
+          path: |
+            build-windows/nexus.exe
+            build-windows/NexusAndroid.exe
+
+  # ---------------------------------------------------------------- #
+  # Release: only on v* tags, packages both platforms                #
+  # ---------------------------------------------------------------- #
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-linux
+          path: dist/nexus-android-emulator-${{ github.ref_name }}-linux
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-windows
+          path: dist/nexus-android-emulator-${{ github.ref_name }}-win64
+
+      - name: Package archives
+        run: |
+          set -eu
+          cd dist
+          chmod +x nexus-android-emulator-*/nexus \
+                   nexus-android-emulator-*/nexus-gui \
+                   nexus-android-emulator-*/nexus_tests 2>/dev/null || true
+          zip -r "nexus-android-emulator-${GITHUB_REF_NAME}-linux.zip" \
+              "nexus-android-emulator-${GITHUB_REF_NAME}-linux"
+          zip -r "nexus-android-emulator-${GITHUB_REF_NAME}-win64.zip" \
+              "nexus-android-emulator-${GITHUB_REF_NAME}-win64"
+          sha256sum *.zip > checksums.sha256
+          ls -l
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v1
+        with:
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            dist/nexus-android-emulator-*-linux.zip
+            dist/nexus-android-emulator-*-win64.zip
+            dist/checksums.sha256

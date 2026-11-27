@@ -1,0 +1,49 @@
+{
+  "name": "nexus-android-emulator-ui",
+  "version": "2.0.0",
+  "description": "Nexus Android Emulator v2.0.0 - Electron control UI (drives the nexus CLI engine)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "build": "electron-builder",
+    "build:win": "electron-builder --win --x64",
+    "build:linux": "electron-builder --linux --x64"
+  },
+  "author": "Nexus Android Team",
+  "license": "MIT",
+  "private": true,
+  "devDependencies": {
+    "electron": "^28.0.0",
+    "electron-builder": "^24.9.1"
+  },
+  "build": {
+    "appId": "com.nexus.emulator",
+    "productName": "Nexus Android Emulator",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer.js",
+      "index.html",
+      "styles.css",
+      "assets/**"
+    ],
+    "win": {
+      "target": ["nsis", "portable"]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "extraResources": [
+      {
+        "from": "../../../build/windows",
+        "to": "engine",
+        "filter": ["nexus.exe", "NexusAndroid.exe", "*.dll"]
+      }
+    ]
+  }
+}
