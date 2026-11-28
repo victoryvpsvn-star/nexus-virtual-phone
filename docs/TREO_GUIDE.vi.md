@@ -1,4 +1,4 @@
-# Hướng Dẫn Treo Máy — Nexus Android Emulator 2.0.0
+# Hướng Dẫn Treo Máy — Nexus Android Emulator 3.0.0
 
 > **Treo máy là gì?** Là để máy ảo Android chạy game/app **liên tục nhiều giờ, nhiều ngày** mà bạn
 > không cần ngồi canh: mở nòng, để qua đêm, hôm sau vào lấy kết quả. Nexus được thiết kế riêng cho
@@ -19,6 +19,7 @@ Tài liệu này viết cho người dùng thực tế, không cần biết lậ
 5. [Lệnh thường dùng hằng ngày](#5-lệnh-thường-dùng-hằng-ngày)
 6. [Mẹo tiết kiệm RAM](#6-mẹo-tiết-kiệm-ram)
 7. [Xử lý sự cố](#7-xử-lý-sự-cố)
+8. [Treo với backend Hyper-V (v3)](#8-treo-với-backend-hyper-v-v3)
 
 ---
 
@@ -26,7 +27,14 @@ Tài liệu này viết cho người dùng thực tế, không cần biết lậ
 
 Trước khi treo máy, kiểm tra đủ 4 mục này (chạy `nexus doctor` là biết ngay thiếu gì):
 
-- [ ] **QEMU đã cài** — Windows: `choco install qemu` hoặc tải installer tại
+> **Từ v3.0.0:** nếu bạn dùng **Windows 10/11 Pro/Enterprise/Education** thì máy mới mặc định chạy
+> trên backend **Hyper-V** — **không cần cài QEMU nữa** (chỉ cần bật Hyper-V, chạy terminal quyền
+> Administrator và vẫn phải cài ADB). Xem hướng dẫn chi tiết:
+> **[HYPERV.vi.md](HYPERV.vi.md)**. Mục QEMU bên dưới chỉ bắt buộc với Linux và với máy tạo bằng
+> `--backend qemu`.
+
+- [ ] **QEMU đã cài** *(chỉ cần cho backend QEMU — Linux mặc định, Windows nếu bạn chọn)* —
+  Windows: `choco install qemu` hoặc tải installer tại
   <https://qemu.weilnetz.de/w64/> rồi thêm `C:\Program Files\qemu` vào PATH.
   Linux: `sudo apt install qemu-system-x86 qemu-utils`.
 - [ ] **ADB đã cài** — tải Android platform-tools tại
@@ -41,7 +49,8 @@ Trước khi treo máy, kiểm tra đủ 4 mục này (chạy `nexus doctor` là
     vẫn treo được nhưng chậm hơn nhiều.
   - Linux: gõ `ls -l /dev/kvm` — nếu thấy file này và user của bạn có quyền đọc/ghi là đạt.
 
-Chạy `nexus doctor` — bạn muốn thấy QEMU, qemu-img, ADB và acceleration đều báo **OK**.
+Chạy `nexus doctor` — bạn muốn thấy các dòng đều báo **OK**: với backend QEMU là QEMU, qemu-img,
+ADB và acceleration; với backend Hyper-V (Windows) là Hyper-V, quyền admin và ADB.
 
 ## 2. Quy trình tạo máy treo chuẩn (từng bước)
 
@@ -249,8 +258,35 @@ Treo nhiều máy thì RAM là vàng. Theo thứ tự hiệu quả:
 | Hai người dùng/nhiều terminal báo lỗi lock | Nexus chỉ cho **một** manager chạy cùng lúc (nexus.lock) | Đóng manager/GUI đang mở. Đây là chủ ý, để tránh 2 tiến trình cùng ghi instances.json. |
 | Qua đêm máy crash mà không thấy tự khởi động lại | Không có tiến trình Nexus nào đang chạy (đã đóng terminal sau `nexus start`) | Mở một terminal riêng, chạy `nexus watch` và để nó chạy suốt đêm — xem Bước 6 ở trên. |
 
-Vẫn kẹt? Xem thêm [INSTALLATION.md](INSTALLATION.md) (tiếng Anh) và event log — phần lớn câu
-trả lời nằm trong `nexus events <id>`.
+Vẫn kẹt? Xem thêm [INSTALLATION.md](INSTALLATION.md) (tiếng Anh), [HYPERV.vi.md](HYPERV.vi.md)
+(Hyper-V) và event log — phần lớn câu trả lời nằm trong `nexus events <id>`.
+
+## 8. Treo với backend Hyper-V (v3)
+
+Từ v3.0.0, máy ảo trên Windows có thể chạy bằng backend **Hyper-V** — hypervisor có sẵn của
+Windows, không cần tải QEMU. Nếu bạn treo máy bằng backend này, những điểm khác biệt cần biết:
+
+- **Treo hoạt động y hệt như backend QEMU** — watchdog, keep-alive, daily restart đều giữ nguyên;
+  backoff khởi động lại vẫn là **30 giây → 2 giờ**, không đổi. Bạn vẫn bật `--treo` như thường và
+  vẫn chạy `nexus watch` qua đêm.
+- **Crash detection qua tiến trình `vmwp.exe`** — mỗi máy ảo Hyper-V có một tiến trình worker
+  riêng tên `vmwp.exe`. Nexus theo dõi pid của tiến trình này: máy ảo crash hoặc dột ngột tắt thì
+  `vmwp.exe` chết, watchdog phát hiện ngay và tự gọi lại trình tự start — cùng cơ chế như theo dõi
+  pid QEMU trước đây.
+- **Máy ảo Hyper-V sống độc lập với Nexus** — Hyper-V service của Windows mới là người quản lý máy
+  ảo, nên bạn đóng Nexus hay đóng terminal thì máy ảo vẫn chạy. Lần Nexus chạy sau sẽ "nhận nuôi"
+  lại máy qua VM GUID đã lưu. (Tất nhiên watchdog/keep-alive chỉ hoạt động khi có tiến trình Nexus
+  đang chạy — `nexus watch` vẫn là bắt buộc để treo qua đêm.)
+- **Chạy `nexus watch` bằng terminal Administrator** — mọi thao tác với máy ảo Hyper-V cần quyền
+  quản trị, nên terminal để `watch` chạy suốt đêm phải là terminal đã mở bằng *Run as administrator*.
+- **Keep-alive cần ADB** — như mọi khi, keep-alive tiêm input qua ADB. Trong máy ảo, bật **Settings
+  → Developer options → ADB over network**. Nếu ADB không kết nối được (IP đổi), chạy
+  `nexus adb-rescan <id>` để Nexus dò lại IP của máy theo địa chỉ MAC tĩnh.
+- **RAM cố định theo profile** — máy ảo Hyper-V không dùng ballooning (RAM không co giãn), mỗi máy
+  chiếm đúng số MB bạn đặt khi tạo. Treo nhiều máy thì tính tổng RAM tất cả máy + RAM Windows ≤ 80%
+  RAM thật.
+
+Chi tiết cài đặt, tuning và xử lý sự cố Hyper-V: **[HYPERV.vi.md](HYPERV.vi.md)**.
 
 ---
 

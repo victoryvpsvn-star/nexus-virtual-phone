@@ -1,7 +1,7 @@
 #ifdef _WIN32
 /*
  * =====================================================================
- * Nexus Android Emulator v2.0.0 - Win32 GUI (gui_win.c)
+ * Nexus Android Emulator v3.0.0 - Win32 GUI (gui_win.c)
  * =====================================================================
  *
  * Dark-themed native front end for the Nexus engine. The whole file is
@@ -23,6 +23,18 @@
  *     immediately; WM_TIMER keeps the metrics fresh.
  *   - v1 state table had 6 entries for a 7-state enum (out-of-bounds
  *     read for RESTARTING). v2 bounds-checks the index.
+ *
+ * v3 (dual backend) additions in this file:
+ *   - Instance list: compact "Backend" column (nexus_backend_name()).
+ *   - Second toolbar row: Console / ADB Rescan / Eject ISO / Hyper-V
+ *     Status / Enable Hyper-V - direct engine v3 API calls; the engine
+ *     does any process spawning (vmconnect, powershell, adb), never us.
+ *   - Create dialog: backend COMBO (Auto / QEMU / Hyper-V; AUTO is legal
+ *     at creation, the engine resolves and persists the concrete one)
+ *     plus an optional manual "ADB IP (Hyper-V)" endpoint with IPv4
+ *     shape validation.
+ *   - Status bar: "guest ip: <ip>" while a Hyper-V instance with a
+ *     discovered guest IP is selected.
  *
  * Rules honored:
  *   - C11 + plain Win32, ANSI (A-suffix) APIs everywhere.
@@ -75,14 +87,21 @@
 #define IDB_STOP_ALL   1010
 #define IDB_DOCTOR     1011
 
+/* v3 backend action buttons: second toolbar row, 1012..1016 */
+#define IDB_CONSOLE       1012    /* console: vmconnect / VNC info       */
+#define IDB_ADB_RESCAN    1013    /* Hyper-V guest ADB re-discovery      */
+#define IDB_EJECT_ISO     1014    /* eject the Hyper-V install ISO       */
+#define IDB_HYPERV_STATUS 1015    /* read-only environment report        */
+#define IDB_HYPERV_ENABLE 1016    /* elevated feature enablement (UAC)   */
+
 #define IDC_LIST       1100        /* instance ListView                   */
 #define IDT_REFRESH    2001        /* 2 s refresh timer                   */
 
 /* main window metrics */
 #define NEXUS_MAIN_W   980
 #define NEXUS_MAIN_H   640
-#define LIST_TOP       94          /* y of the ListView inside the client */
-#define NEXUS_NCOLS    10          /* ID..Treo                            */
+#define LIST_TOP       132         /* y of the ListView (below toolbar 2) */
+#define NEXUS_NCOLS    11          /* ID..Treo + Backend (v3)             */
 
 /* ------------------------------------------------------------------ */
 /* Dark theme                                                          */
@@ -125,6 +144,7 @@ typedef struct {
     char adb[12];                         /* column 7  port or "-"       */
     char vnc[12];                         /* column 8  port or "-"       */
     char treo[8];                         /* column 9  "On"/"Off"        */
+    char backend[16];                     /* column 10 "qemu"/"hyperv"   */
 } RowShadow;
 
 static RowShadow g_shadow[NEXUS_MAX_INSTANCES];
@@ -141,6 +161,8 @@ enum {
     CTL_CHK_HEADLESS, CTL_CHK_ADB, CTL_CHK_TREO, CTL_CHK_LOWP, /* CHECKBOX*/
     CTL_KEEPALIVE,                         /* seconds EDIT (numeric)      */
     CTL_HOUR,                              /* daily restart COMBO         */
+    CTL_BACKEND,                           /* v3 backend COMBO            */
+    CTL_ADBIP,                             /* v3 ADB IP EDIT (Hyper-V)    */
     CTL_COUNT
 };
 
@@ -161,10 +183,11 @@ static const char k_state_names[7][12] = {
     "Stopped", "Starting", "Running", "Paused", "Stopping", "Error", "Restarting"
 };
 
-/* ListView columns: ID, Name, Status, CPU, RAM, Uptime, Restarts, ADB, VNC, Treo */
-static const int   k_col_widths[NEXUS_NCOLS] = { 45, 180, 90, 70, 80, 110, 70, 70, 70, 50 };
+/* ListView columns: ID, Name, Status, CPU, RAM, Uptime, Restarts, ADB,
+ * VNC, Treo + Backend (v3: compact "qemu"/"hyperv" tag). */
+static const int   k_col_widths[NEXUS_NCOLS] = { 45, 180, 90, 70, 80, 110, 70, 70, 70, 50, 60 };
 static const char *k_col_names[NEXUS_NCOLS]  = {
-    "ID", "Name", "Status", "CPU", "RAM", "Uptime", "Restarts", "ADB", "VNC", "Treo"
+    "ID", "Name", "Status", "CPU", "RAM", "Uptime", "Restarts", "ADB", "VNC", "Treo", "Backend"
 };
 
 /* Toolbar: label, control id, width in px (placed left to right, 6 px gap). */
@@ -184,6 +207,15 @@ static const ToolbarItem k_toolbar[] = {
     { "Doctor",      IDB_DOCTOR,     70 },
 };
 
+/* v3 backend actions: second toolbar row, same factory and spacing. */
+static const ToolbarItem k_toolbar2[] = {
+    { "Console",        IDB_CONSOLE,       80 },
+    { "ADB Rescan",     IDB_ADB_RESCAN,   102 },
+    { "Eject ISO",      IDB_EJECT_ISO,     92 },
+    { "Hyper-V Status", IDB_HYPERV_STATUS,134 },
+    { "Enable Hyper-V", IDB_HYPERV_ENABLE,134 },
+};
+
 /* Combo box backing values (index into these == CB_GETCURSEL result). */
 static const int k_cpu_values[]  = { 1, 2, 3, 4, 6, 8 };
 static const int k_ram_values[]  = { 1024, 2048, 3072, 4096, 6144, 8192 };
@@ -193,6 +225,13 @@ static const int k_res_h[]       = { 720, 900, 1080, 1280 };
 static const int k_prof_values[] = {
     NEXUS_PROFILE_ECO, NEXUS_PROFILE_BALANCED,
     NEXUS_PROFILE_PERFORMANCE, NEXUS_PROFILE_TREO
+};
+
+/* Create-dialog backend COMBO backing values (index == CB_GETCURSEL).
+ * AUTO is legal at creation time only; the engine resolves it for this
+ * OS and persists the concrete backend (v2 disks stay on QEMU). */
+static const int k_backend_values[] = {
+    NEXUS_BACKEND_AUTO, NEXUS_BACKEND_QEMU, NEXUS_BACKEND_HYPERV
 };
 
 /* ------------------------------------------------------------------ */
@@ -222,6 +261,43 @@ static void fmt_uptime(char *dst, int len, uint64_t sec)
     }
 }
 
+/* Basic IPv4 shape check for the create dialog's manual "ADB IP" field:
+ * exactly four dot-separated decimal octets, digits only, 0..255 each.
+ * An empty/NULL string is valid (it means "auto-discover the guest"). */
+static int valid_ipv4(const char *s)
+{
+    int octets = 0;
+
+    if (s == NULL || s[0] == '\0') {
+        return 1;
+    }
+    while (*s != '\0') {
+        int val = 0, digits = 0;
+
+        while (*s >= '0' && *s <= '9') {
+            val = val * 10 + (*s - '0');
+            digits++;
+            s++;
+            if (digits > 3) {
+                return 0;                     /* >999 or huge octet       */
+            }
+        }
+        if (digits == 0 || val > 255) {
+            return 0;                         /* empty / out of range     */
+        }
+        octets++;
+        if (*s == '.') {
+            s++;
+            if (*s == '\0') {
+                return 0;                     /* trailing dot             */
+            }
+        } else if (*s != '\0') {
+            return 0;                         /* junk character           */
+        }
+    }
+    return (octets == 4);
+}
+
 /* Delete the GDI objects owned by this module. Only ever called from
  * gui_run() after the message loop ended, i.e. when no window that uses
  * the class background brush or the fonts can paint anymore. */
@@ -248,6 +324,7 @@ static const char *row_field(const RowShadow *row, int col)
     case 7:  return row->adb;
     case 8:  return row->vnc;
     case 9:  return row->treo;
+    case 10: return row->backend;
     default: return "";
     }
 }
@@ -327,9 +404,12 @@ static void combo_add(HWND combo, const char *text)
 /* Status bar                                                          */
 /* ------------------------------------------------------------------ */
 
-static void update_status_bar(int engine_count)
+/* guest_ip: non-empty while the selected instance is a Hyper-V guest
+ * with a discovered guest IP (refresh_list() looks it up in the array it
+ * already fetched); the value is appended to the status line. */
+static void update_status_bar(int engine_count, const char *guest_ip)
 {
-    char text[NEXUS_MAX_PATH + 128];
+    char text[NEXUS_MAX_PATH + 192];
 
     if (g_hwnd_status == NULL) {
         return;
@@ -337,6 +417,10 @@ static void update_status_bar(int engine_count)
     nx_snfmt(text, (int)sizeof(text), "%d instance%s | engine v%s | %s",
              engine_count, (engine_count == 1) ? "" : "s",
              nexus_get_version(), nexus_get_data_dir());
+    if (guest_ip != NULL && guest_ip[0] != '\0') {
+        nx_strlcat(text, "  |  guest ip: ", (size_t)sizeof(text));
+        nx_strlcat(text, guest_ip, (size_t)sizeof(text));
+    }
     SetWindowTextA(g_hwnd_status, text);
 }
 
@@ -412,6 +496,8 @@ static void refresh_list(void)
             nx_strlcpy(row->vnc, "-", sizeof(row->vnc));
         }
         nx_strlcpy(row->treo, in->config.treo_mode ? "On" : "Off", sizeof(row->treo));
+        nx_strlcpy(row->backend, nexus_backend_name(in->config.backend),
+                   sizeof(row->backend));
     }
 
     /* 2. Membership changed -> rebuild the whole list (v1 did this every
@@ -477,7 +563,23 @@ static void refresh_list(void)
         memcpy(g_shadow, next, sizeof(RowShadow) * (size_t)n);
     }
 
-    update_status_bar(n);
+    /* v3: surface the selected Hyper-V guest's IP in the status bar.
+     * Looked up in the array we already hold (no extra engine call);
+     * stays "" for QEMU rows and undiscovered guests. */
+    {
+        const char *guest_ip = "";
+        int sel = selected_id();
+
+        for (i = 0; sel > 0 && i < n; i++) {
+            if (infos[i].id == sel &&
+                infos[i].config.backend == NEXUS_BACKEND_HYPERV &&
+                infos[i].guest_ip[0] != '\0') {
+                guest_ip = infos[i].guest_ip;
+                break;
+            }
+        }
+        update_status_bar(n, guest_ip);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -498,7 +600,7 @@ static int build_main_controls(HWND hwnd)
     }
     g_hwnd_subtitle = CreateWindowExA(0, "STATIC",
                                       "v" NEXUS_VERSION_STRING
-                                      "  |  ultra-lightweight Android on QEMU",
+                                      "  |  ultra-lightweight Android on Hyper-V / QEMU",
                                       WS_CHILD | WS_VISIBLE | SS_LEFT,
                                       13, 38, 520, 18, hwnd, NULL, g_hInst, NULL);
     if (g_hwnd_subtitle) {
@@ -512,6 +614,17 @@ static int build_main_controls(HWND hwnd)
             make_button(hwnd, k_toolbar[i].label, k_toolbar[i].id,
                         bx, 58, k_toolbar[i].w, 30, FALSE);
             bx += k_toolbar[i].w + 6;
+        }
+    }
+
+    /* v3 backend actions: second toolbar row (the ListView moved down to
+     * LIST_TOP to make room); same factory, same 6 px gap. */
+    {
+        int bx = 12;
+        for (i = 0; i < (int)ARRAYSIZE(k_toolbar2); i++) {
+            make_button(hwnd, k_toolbar2[i].label, k_toolbar2[i].id,
+                        bx, 92, k_toolbar2[i].w, 30, FALSE);
+            bx += k_toolbar2[i].w + 6;
         }
     }
 
@@ -598,6 +711,9 @@ static void build_dlg_controls(HWND dlg)
     static const char *k_res_items[]  = { "1280x720", "1600x900",
                                           "1920x1080", "800x1280" };
     static const char *k_prof_items[] = { "Eco", "Balanced", "Performance", "Treo" };
+    static const char *k_backend_items[] = {
+        "Auto (Hyper-V on Windows)", "QEMU", "Hyper-V"
+    };
     int i, hour;
 
     /* ---- name row (shared by both modes) ---- */
@@ -692,9 +808,22 @@ static void build_dlg_controls(HWND dlg)
     }
     SendMessageA(g_ctl[CTL_HOUR], CB_SETCURSEL, (WPARAM)0, 0);     /* off */
 
+    /* ---- v3 backend (engine resolves AUTO and persists the winner) ---- */
+    dlg_label(dlg, "Backend:", 16, 304, 100);
+    g_ctl[CTL_BACKEND] = make_combo(dlg, 120, 300, 230, 160);
+    for (i = 0; i < (int)ARRAYSIZE(k_backend_items); i++) {
+        combo_add(g_ctl[CTL_BACKEND], k_backend_items[i]);
+    }
+    SendMessageA(g_ctl[CTL_BACKEND], CB_SETCURSEL, (WPARAM)0, 0);  /* Auto */
+
+    /* ---- v3 manual ADB endpoint (optional, Hyper-V only) ---- */
+    dlg_label(dlg, "ADB IP:", 16, 334, 100);
+    g_ctl[CTL_ADBIP] = make_edit(dlg, "", 120, 330, 160, 22, FALSE);
+    dlg_label(dlg, "(Hyper-V)", 286, 334, 110);
+
     /* ---- action buttons ---- */
-    make_button(dlg, "Create", IDOK, 188, 316, 100, 28, TRUE);
-    make_button(dlg, "Cancel", IDCANCEL, 298, 316, 100, 28, FALSE);
+    make_button(dlg, "Create", IDOK, 188, 376, 100, 28, TRUE);
+    make_button(dlg, "Cancel", IDCANCEL, 298, 376, 100, 28, FALSE);
 }
 
 /*
@@ -755,6 +884,32 @@ static void on_dlg_ok(HWND hwnd)
     cfg.profile    = (NexusPerfProfile)pick_int(k_prof_values,
                               (int)ARRAYSIZE(k_prof_values),
                               combo_index(CTL_PROFILE), NEXUS_PROFILE_BALANCED);
+
+    /* v3 backend: AUTO is legal here; the engine resolves it for this OS
+     * and persists the concrete value (old QEMU disks stay on QEMU). */
+    cfg.backend = pick_int(k_backend_values, (int)ARRAYSIZE(k_backend_values),
+                           combo_index(CTL_BACKEND), NEXUS_BACKEND_AUTO);
+
+    /* v3 manual ADB endpoint: empty = auto-discover the Hyper-V guest IP
+     * by MAC. Validate the shape so a typo cannot silently break ADB. */
+    if (g_ctl[CTL_ADBIP] != NULL) {
+        char ip[64];
+
+        GetWindowTextA(g_ctl[CTL_ADBIP], ip, (int)sizeof(ip));
+        nx_trim(ip);
+        if (valid_ipv4(ip) == 0) {
+            MessageBoxA(hwnd,
+                        "Invalid ADB IP.\n\n"
+                        "Enter a plain IPv4 address such as 192.168.77.50\n"
+                        "(four octets 0-255), or leave the field empty to\n"
+                        "auto-discover the Hyper-V guest address.",
+                        NEXUS_APP_NAME, MB_ICONERROR);
+            return;                              /* keep the dialog open  */
+        }
+        if (ip[0] != '\0') {
+            nx_strlcpy(cfg.adb_ip, ip, sizeof(cfg.adb_ip));
+        }
+    }
 
     cfg.headless     = (dlg_checked(CTL_CHK_HEADLESS) != 0);
     cfg.enable_adb   = (dlg_checked(CTL_CHK_ADB) != 0);
@@ -872,7 +1027,7 @@ static int show_dialog(int mode, const char *default_name)
     BOOL gm = TRUE;    /* only a real GetMessage() result can make it 0 */
     RECT rw;
     int w = 420;
-    int h = (mode == DLG_MODE_CREATE) ? 430 : 190;
+    int h = (mode == DLG_MODE_CREATE) ? 490 : 190;   /* v3: +backend rows */
     int x, y;
 
     if (g_hwnd_main == NULL) {
@@ -1150,13 +1305,143 @@ static void on_btn_doctor(HWND hwnd)
 {
     static char report[8192];                    /* static: big buffer    */
     int rc = nexus_doctor(report, (int)sizeof(report));
+    /* Icon parity with the CLI exit code: QEMU tools are only REQUIRED
+     * when new instances default to the QEMU backend. With the Hyper-V
+     * default a missing QEMU is a note in the report, not a warning -
+     * hyper-v instances never spawn it. */
+    bool qemu_missing = (rc & 0x3) != 0x3;
+    bool fatal = qemu_missing &&
+                 nexus_get_default_backend() != NEXUS_BACKEND_HYPERV;
 
     if (report[0] == '\0') {
         nx_snfmt(report, (int)sizeof(report),
                  "Doctor completed with no report (rc=%d).", rc);
     }
     MessageBoxA(hwnd, report, "Nexus Doctor",
-                (rc == 0) ? MB_ICONINFORMATION : MB_ICONWARNING);
+                fatal ? MB_ICONWARNING : MB_ICONINFORMATION);
+}
+
+/* v3: open the instance console. Hyper-V -> the engine spawns vmconnect;
+ * QEMU -> no window exists (the engine prints the VNC endpoint to its
+ * stdout, which a -mwindows GUI does not have), so the GUI surfaces the
+ * endpoint from the instance info instead. */
+static void on_btn_console(HWND hwnd)
+{
+    int id = need_selection(hwnd);
+    NexusInstanceInfo info;
+    char msg[NEXUS_MAX_ERR + 160];
+
+    if (id <= 0) {
+        return;
+    }
+    if (nexus_console_open(id) != 0) {
+        show_engine_error(hwnd, "open the console of", id);
+        return;
+    }
+    if (nexus_get_instance_info(id, &info) == 0 &&
+        info.config.backend == NEXUS_BACKEND_QEMU) {
+        if (info.vnc_port > 0) {
+            nx_snfmt(msg, (int)sizeof(msg),
+                     "Instance %d runs on QEMU (no console window).\n\n"
+                     "Connect a VNC viewer to 127.0.0.1:%d to see the screen.",
+                     id, info.vnc_port);
+        } else {
+            nx_snfmt(msg, (int)sizeof(msg),
+                     "Instance %d runs on QEMU (no console window).\n\n"
+                     "Start it first; the VNC endpoint then appears in\n"
+                     "the VNC column of the list.",
+                     id);
+        }
+    } else {
+        nx_snfmt(msg, (int)sizeof(msg),
+                 "Console request for instance %d sent.\n\n"
+                 "The Hyper-V connection window (vmconnect) is opening.",
+                 id);
+    }
+    MessageBoxA(hwnd, msg, NEXUS_APP_NAME, MB_ICONINFORMATION);
+    refresh_list();
+}
+
+/* v3: re-discover the Hyper-V guest ADB endpoint (MAC -> IP, subnet
+ * scan) and let the engine reconnect adb. QEMU: engine no-op. */
+static void on_btn_adb_rescan(HWND hwnd)
+{
+    int id = need_selection(hwnd);
+    char msg[NEXUS_MAX_ERR + 96];
+
+    if (id <= 0) {
+        return;
+    }
+    if (nexus_adb_rescan(id) != 0) {
+        show_engine_error(hwnd, "rescan ADB for", id);
+        return;
+    }
+    nx_snfmt(msg, (int)sizeof(msg),
+             "ADB rescan finished for instance %d.", id);
+    MessageBoxA(hwnd, msg, NEXUS_APP_NAME, MB_ICONINFORMATION);
+    refresh_list();               /* ADB port / guest ip may have changed */
+}
+
+/* v3: eject the install ISO from a Hyper-V VM (the engine also does
+ * this automatically on every non-install start). QEMU: no-op. */
+static void on_btn_eject_iso(HWND hwnd)
+{
+    int id = need_selection(hwnd);
+    char msg[NEXUS_MAX_ERR + 96];
+
+    if (id <= 0) {
+        return;
+    }
+    if (nexus_iso_eject(id) != 0) {
+        show_engine_error(hwnd, "eject the ISO of", id);
+        return;
+    }
+    nx_snfmt(msg, (int)sizeof(msg),
+             "Install ISO ejected from instance %d.", id);
+    MessageBoxA(hwnd, msg, NEXUS_APP_NAME, MB_ICONINFORMATION);
+    refresh_list();
+}
+
+/* v3: read-only Hyper-V environment report (module, hypervisor, admin,
+ * vmconnect, switch, edition). Same pattern as the Doctor action. */
+static void on_btn_hyperv_status(HWND hwnd)
+{
+    static char report[8192];                 /* static: big buffer      */
+    int rc = nexus_hyperv_status(report, (int)sizeof(report));
+
+    if (report[0] == '\0') {
+        nx_snfmt(report, (int)sizeof(report),
+                 "Hyper-V status check produced no report (rc=%d).", rc);
+    }
+    MessageBoxA(hwnd, report, "Hyper-V Status", MB_OK | MB_ICONINFORMATION);
+}
+
+/* v3: launch the elevated Hyper-V enablement (UAC prompt; a reboot is
+ * required to finish). Confirmed first because it changes machine state. */
+static void on_btn_hyperv_enable(HWND hwnd)
+{
+    static char out[2048];                    /* static: big buffer      */
+    int rc;
+
+    if (MessageBoxA(hwnd,
+                    "Enable Hyper-V on this machine?\n\n"
+                    "The tool relaunches itself elevated (UAC prompt) to\n"
+                    "turn on the Hyper-V Windows features. A reboot is\n"
+                    "required to finish. Existing QEMU instances keep\n"
+                    "working either way.",
+                    "Enable Hyper-V",
+                    MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        return;
+    }
+    out[0] = '\0';
+    rc = nexus_hyperv_enable(out, (int)sizeof(out));
+    if (out[0] == '\0') {
+        nx_snfmt(out, (int)sizeof(out),
+                 "Hyper-V enablement %s (rc=%d).",
+                 (rc == 0) ? "launched" : "failed", rc);
+    }
+    MessageBoxA(hwnd, out, "Enable Hyper-V",
+                (rc == 0) ? MB_ICONINFORMATION : MB_ICONERROR);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1201,17 +1486,22 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg,
         int id = (int)LOWORD(wParam);
 
         switch (id) {
-        case IDB_NEW:        on_btn_new(hwnd);        break;
-        case IDB_START:      on_btn_start(hwnd);      break;
-        case IDB_STOP:       on_btn_stop(hwnd);       break;
-        case IDB_RESTART:    on_btn_restart(hwnd);    break;
-        case IDB_DELETE:     on_btn_delete(hwnd);     break;
-        case IDB_CLONE:      on_btn_clone(hwnd);      break;
-        case IDB_SCREENSHOT: on_btn_screenshot(hwnd); break;
-        case IDB_TREO:       on_btn_treo(hwnd);       break;
-        case IDB_START_ALL:  on_btn_start_all(hwnd);  break;
-        case IDB_STOP_ALL:   on_btn_stop_all(hwnd);   break;
-        case IDB_DOCTOR:     on_btn_doctor(hwnd);     break;
+        case IDB_NEW:           on_btn_new(hwnd);           break;
+        case IDB_START:         on_btn_start(hwnd);         break;
+        case IDB_STOP:          on_btn_stop(hwnd);          break;
+        case IDB_RESTART:       on_btn_restart(hwnd);       break;
+        case IDB_DELETE:        on_btn_delete(hwnd);        break;
+        case IDB_CLONE:         on_btn_clone(hwnd);         break;
+        case IDB_SCREENSHOT:    on_btn_screenshot(hwnd);    break;
+        case IDB_TREO:          on_btn_treo(hwnd);          break;
+        case IDB_START_ALL:     on_btn_start_all(hwnd);     break;
+        case IDB_STOP_ALL:      on_btn_stop_all(hwnd);      break;
+        case IDB_DOCTOR:        on_btn_doctor(hwnd);        break;
+        case IDB_CONSOLE:       on_btn_console(hwnd);       break;
+        case IDB_ADB_RESCAN:    on_btn_adb_rescan(hwnd);    break;
+        case IDB_EJECT_ISO:     on_btn_eject_iso(hwnd);     break;
+        case IDB_HYPERV_STATUS: on_btn_hyperv_status(hwnd); break;
+        case IDB_HYPERV_ENABLE: on_btn_hyperv_enable(hwnd); break;
         default: break;
         }
         return 0;

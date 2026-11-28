@@ -1,6 +1,6 @@
 /*
  * =====================================================================
- * Nexus Android Emulator v2.0.0 - application entry point (main.c)
+ * Nexus Android Emulator v3.0.0 - application entry point (main.c)
  * =====================================================================
  *
  * One translation unit, two faces:

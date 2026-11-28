@@ -3,9 +3,14 @@
  *
  * Single source of truth: <data_dir>/instances.json
  *   { "next_id": 3,
+ *     "default_backend": 2,
  *     "default_iso": "android-x86_64-9.0-r2.iso",
- *     "instances": [ {id, config{...}, adb_port, vnc_port, qmp_port,
- *                     restart_count, install_pending} ... ] }
+ *     "instances": [ {id, config{..., backend, adb_ip}, adb_port, vnc_port,
+ *                     qmp_port, vm_guid, restart_count, install_pending} ... ] }
+ *
+ * v2 -> v3 migration: instances without a "backend" field default to
+ * QEMU (their qcow2 disks are incompatible with Hyper-V); a missing
+ * "default_backend" becomes AUTO (resolved at create time).
  *
  * Writes are atomic (tmp + rename) and include a rotating .bak.
  */
@@ -25,10 +30,13 @@ typedef struct {
     int                  qmp_port;
     int                  restart_count;
     bool                 install_pending;   /* boot ISO once to install  */
+    char                 vm_guid[48];       /* Hyper-V VMId, "" if none  */
+    char                 guest_ip[64];      /* last known guest IP (HV)  */
 } NxStoredInstance;
 
 typedef struct {
     int              next_id;
+    int              default_backend;    /* NexusBackend; AUTO for v2 files */
     char             default_iso[NEXUS_MAX_PATH];
     NxStoredInstance items[NEXUS_MAX_INSTANCES];
     int              count;

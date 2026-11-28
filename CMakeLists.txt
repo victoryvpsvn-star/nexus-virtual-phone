@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NexusAndroid VERSION 2.0.0 LANGUAGES C)
+project(NexusAndroid VERSION 3.0.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -25,6 +25,7 @@ set(CORE_SOURCES
     source/core/qmp_client.c
     source/core/instance_store.c
     source/core/qemu_launcher.c
+    source/core/hyperv_backend.c
     source/core/watchdog.c
     source/core/adb_integration.c
     source/core/emulation_engine.c
@@ -48,7 +49,7 @@ target_include_directories(nexus_core PUBLIC source/core)
 target_compile_definitions(nexus_core PRIVATE NEXUS_BUILDING_CORE)
 
 if(WIN32)
-    target_link_libraries(nexus_core ws2_32 user32 advapi32 psapi gdi32)
+    target_link_libraries(nexus_core ws2_32 user32 advapi32 psapi gdi32 iphlpapi)
     if(MINGW)
         target_link_options(nexus_core PRIVATE -static-libgcc)
         target_compile_options(nexus_core PRIVATE -Wall -Wextra)

@@ -1,7 +1,7 @@
 {
   "name": "nexus-android-emulator-ui",
-  "version": "2.0.0",
-  "description": "Nexus Android Emulator v2.0.0 - Electron control UI (drives the nexus CLI engine)",
+  "version": "3.0.0",
+  "description": "Nexus Android Emulator v3.0.0 - Electron control UI (drives the nexus CLI engine)",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

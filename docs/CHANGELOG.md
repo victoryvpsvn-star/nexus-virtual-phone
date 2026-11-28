@@ -3,6 +3,78 @@
 All notable changes to this project are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.0.0] — 2026-11-28
+
+**Hyper-V native backend — no QEMU download on Windows.** On Windows, Nexus now runs Android-x86
+VMs directly on the built-in Hyper-V hypervisor; QEMU remains the default backend on Linux and is
+available as an optional Windows fallback. New instances on Windows default to Hyper-V; every
+instance persists a concrete `backend` (`qemu`|`hyperv`).
+
+### Added
+
+- Hyper-V backend (Windows): Generation 1 VM (BIOS boot — Android-x86 needs legacy boot), sparse
+  dynamic VHDX provisioned via `New-VHD`, fixed memory (`DynamicMemoryEnabled $false` — no
+  ballooning jitter), auto-checkpoints / checkpoint type disabled (the Windows 10 1903+ default
+  checkpoint behavior is a perf killer), static MAC per instance (deterministic, derived from the
+  instance id), `Set-VMVideo` to the instance resolution, and `vmconnect.exe` console integration
+  via `nexus console <id>`.
+- Hyper-V performance tuning per profile, applied at VM creation and on re-tune: CPU
+  `RelativeWeight` eco=50 / balanced=100 / treo=100 / performance=200, CPU reserve 10% for the
+  performance profile (0 otherwise), `CompatibilityForMigrationEnabled $false` so host CPU
+  features are exposed to the guest.
+- Backend selection: `nexus create --backend <auto|qemu|hyperv>` (`auto` resolves once at creation
+  time — Hyper-V on Windows, QEMU on Linux — and is never persisted) and
+  `nexus backend [qemu|hyperv]` to show/set the default backend for new instances. Existing
+  instances always keep their own persisted backend.
+- ADB over the host-private Hyper-V NAT subnet: automatic guest IP discovery by the instance's
+  static MAC (`Get-NetNeighbor`) with a fallback subnet scan for an open ADB port; manual
+  override `nexus create --adb-ip <ip>`; re-discovery command `nexus adb-rescan <id>`. Switch
+  policy: prefer "Default Switch", else the first external switch, else create an internal
+  "NexusNAT" switch + NetNat.
+- Crash supervision for Hyper-V instances with **zero watchdog changes**: the per-VM Hyper-V
+  worker process (`vmwp.exe`) is resolved after `Start-VM` and published to the engine as the
+  instance pid. `vmwp.exe` dies whenever the VM stops or crashes, so the existing pid-based
+  watchdog detects Hyper-V crashes exactly like QEMU crashes — backoff (30 s → 2 h), keep-alive
+  and daily restart behavior are unchanged.
+- Screenshots on Hyper-V instances via `adb exec-out screencap -p` (the QEMU backend keeps QMP
+  `screendump`).
+- New CLI commands: `nexus hyperv status` (deep environment report: module, hypervisor, admin,
+  vmconnect, switch, edition), `nexus hyperv enable` (elevated enablement with UAC prompt + reboot
+  hint), `nexus hyperv cleanup` (removes orphaned `NEXUS-*` Hyper-V VMs not in the store),
+  `nexus console <id>` (vmconnect for Hyper-V, prints the VNC endpoint for QEMU),
+  `nexus iso-eject <id>` (detach the install ISO; also automatic on every non-install start;
+  QEMU no-op), `nexus adb-rescan <id>`.
+- Documentation: new Vietnamese Hyper-V guide ([docs/HYPERV.vi.md](HYPERV.vi.md)); README,
+  INSTALLATION and the Vietnamese treo guide updated for the dual-backend world.
+
+### Changed
+
+- Store format v3: `instances.json` gains per-instance `backend`, `adb_ip`, `vm_guid` (Hyper-V
+  VMId) and `guest_ip` (last known NAT address), plus a store-level `default_backend`. Fully
+  back-compatible: v2 stores load unchanged and their instances stay on QEMU automatically
+  (their qcow2 disks are incompatible with Hyper-V).
+- New instances on Windows now default to the Hyper-V backend; the Linux default remains QEMU.
+  Windows users who prefer QEMU opt in with `nexus create --backend qemu` (QEMU still has to be
+  installed for that backend).
+- `nexus doctor` on Windows now folds in the Hyper-V environment report; `nexus version` reports
+  3.0.0.
+- CMake links `iphlpapi` on Windows (used by the subnet/IP discovery helpers of the Hyper-V
+  backend).
+
+### Notes (honest requirements & limitations of the Hyper-V backend)
+
+- Requires Windows 10/11 **Pro/Enterprise/Education** — Windows Home does not include Hyper-V
+  and is not supported by this backend (use the QEMU backend there).
+- The Hyper-V feature must be enabled (`nexus hyperv enable` + reboot) and the manager must run
+  elevated (Administrator) for VM operations; VT-x/AMD-V must be enabled in BIOS/UEFI.
+- Guests need a Hyper-V-aware kernel: Android-x86 9.0+ (9.0-r2 recommended) or BlissOS. ADB
+  platform-tools remain required on all backends (input injection, keep-alive, macros,
+  screenshots).
+- The Hyper-V console is basic video only — a plain framebuffer, no 3D acceleration, no virgl.
+  There is no GPU paravirtualization for Android guests today; the smoothest path is the tuned
+  compute side (CPU profile weight/reserve, fixed RAM, no auto-checkpoints). We claim no
+  benchmark numbers — only these structural facts.
+
 ## [2.0.0] — 2026-11-27
 
 **Soul Android Emulator 1.0.0 → Nexus Android Emulator 2.0.0**: complete ground-up rewrite and

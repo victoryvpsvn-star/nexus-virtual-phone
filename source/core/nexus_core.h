@@ -1,11 +1,15 @@
 /*
- * Nexus Android Emulator - Core Public API (v2.0.0)
- * Ultra-lightweight, high-stability Android emulator manager on QEMU.
+ * Nexus Android Emulator - Core Public API (v3.0.0)
+ * Ultra-lightweight, high-stability Android emulator manager.
+ * v3: dual backend - Hyper-V (native Windows hypervisor, no QEMU needed)
+ *     or QEMU (Linux default / optional Windows fallback).
  *
- * Design principles (v2 rewrite):
+ * Design principles (v2 rewrite, kept in v3):
  *   - Single source of truth: the C engine owns instances.json on disk.
- *   - No system()/popen anywhere: all child processes spawn via argv arrays.
- *   - All network services (VNC/QMP/ADB forward) bind to 127.0.0.1 only.
+ *   - No system()/popen anywhere: all child processes spawn via argv arrays
+ *     (Hyper-V is driven through powershell.exe argv spawns, never a shell).
+ *   - All network services (VNC/QMP/ADB) bind to 127.0.0.1 only, or reach
+ *     the guest over the host-private Hyper-V NAT subnet.
  *   - "Treo" (long-running AFK) is a first-class feature: watchdog thread,
  *     crash auto-restart with backoff, anti-idle keep-alive, daily restart.
  *   - Cross-platform: Windows (Win32/MinGW) + Linux (POSIX), C11, no deps.
@@ -40,10 +44,10 @@
 /* Version                                                             */
 /* ------------------------------------------------------------------ */
 
-#define NEXUS_VERSION_MAJOR 2
+#define NEXUS_VERSION_MAJOR 3
 #define NEXUS_VERSION_MINOR 0
 #define NEXUS_VERSION_PATCH 0
-#define NEXUS_VERSION_STRING "2.0.0"
+#define NEXUS_VERSION_STRING "3.0.0"
 #define NEXUS_APP_NAME       "Nexus Android Emulator"
 #define NEXUS_APP_SLUG       "nexus"
 
@@ -87,6 +91,26 @@ typedef enum {
 } NexusPerfProfile;
 
 /* ------------------------------------------------------------------ */
+/* Virtualization backend (v3)                                         */
+/* ------------------------------------------------------------------ */
+
+/* The instance config stores a CONCRETE backend (never AUTO after the
+ * instance exists): "auto" is resolved once at creation time. This keeps
+ * v2 instances (created before the field existed) on QEMU - their qcow2
+ * disks are incompatible with Hyper-V - while new Windows instances get
+ * Hyper-V with zero QEMU download. */
+typedef enum {
+    NEXUS_BACKEND_AUTO = 0,   /* creation-time only: Hyper-V on Windows,
+                               * QEMU on Linux; never persisted            */
+    NEXUS_BACKEND_QEMU = 1,   /* external qemu-system-x86_64 + qemu-img   */
+    NEXUS_BACKEND_HYPERV = 2  /* native Hyper-V VM (Windows only)         */
+} NexusBackend;
+
+/* Resolve AUTO for this build. NEXUS_BACKEND_HYPERV on Windows, QEMU on
+ * everything else. */
+int nexus_backend_default_for_os(void);
+
+/* ------------------------------------------------------------------ */
 /* Instance configuration (persisted)                                  */
 /* ------------------------------------------------------------------ */
 
@@ -99,6 +123,7 @@ typedef struct {
     int      width, height;              /* resolution                   */
     int      dpi;                        /* 120..640                     */
     NexusPerfProfile profile;
+    int      backend;                    /* NexusBackend (concrete 1|2)  */
 
     /* booleans */
     bool     headless;                   /* no VNC window (treo farms)   */
@@ -107,6 +132,10 @@ typedef struct {
     bool     auto_restart;               /* restart on crash (backoff)   */
     bool     keep_alive;                 /* anti-idle input              */
     bool     low_priority;               /* background priority          */
+
+    /* Hyper-V: manual ADB endpoint override ("192.168.77.50"). Empty =
+     * auto-discover the guest IP by MAC. Ignored by the QEMU backend. */
+    char     adb_ip[64];
 
     /* treo tuning */
     int      keep_alive_interval_sec;    /* 10..3600, default 60         */
@@ -123,10 +152,14 @@ typedef struct {
     NexusInstanceState   state;
     NexusInstanceConfig  config;
 
-    uint64_t             pid;            /* QEMU process id              */
+    uint64_t             pid;            /* QEMU pid / Hyper-V vmwp pid  */
     int                  adb_port;
     int                  vnc_port;
     int                  qmp_port;
+
+    /* Hyper-V runtime extras (v3) */
+    char                 vm_guid[48];    /* Hyper-V VMId, "" if none/QEMU*/
+    char                 guest_ip[64];   /* last known guest IP (NAT)    */
 
     /* live metrics (updated by watchdog) */
     double               cpu_usage;      /* percent of one core*100 avg  */
@@ -186,6 +219,29 @@ NEXUS_API int nexus_batch_stop(int force);
 /* Treo */
 NEXUS_API int nexus_set_treo_mode(int id, bool on);
 NEXUS_API int nexus_keep_alive_now(int id);      /* inject one anti-idle input */
+
+/* Backend control (v3) */
+NEXUS_API int  nexus_set_default_backend(int backend); /* store persisted    */
+NEXUS_API int  nexus_get_default_backend(void);        /* concrete (resolved)*/
+NEXUS_API const char *nexus_backend_name(int backend); /* "qemu"/"hyperv"   */
+/* Open the instance console window: Hyper-V -> vmconnect.exe, QEMU -> prints
+ * the VNC endpoint (no window is opened). 0 ok. */
+NEXUS_API int  nexus_console_open(int id);
+/* Hyper-V: eject the install ISO (also automatic on every non-install
+ * start). QEMU: no-op. 0 ok. */
+NEXUS_API int  nexus_iso_eject(int id);
+/* Hyper-V: re-discover the guest ADB endpoint (MAC->IP, subnet scan) and
+ * reconnect adb. 0 ok. */
+NEXUS_API int  nexus_adb_rescan(int id);
+/* Hyper-V deep environment report (module, hypervisor, admin, vmconnect,
+ * switch, edition). Writes multi-line human text. Returns bitmask. */
+NEXUS_API int  nexus_hyperv_status(char *report, int report_len);
+/* Launch the elevated Hyper-V enablement (UAC prompt; reboot required).
+ * out receives the human summary. 0 = elevation launched. */
+NEXUS_API int  nexus_hyperv_enable(char *out, int out_len);
+/* Remove NEXUS-* Hyper-V VMs that have no instance in the store (orphans
+ * from deleted instances). Returns count removed, -1 on error. */
+NEXUS_API int  nexus_hyperv_cleanup(void);
 
 /* ------------------------------------------------------------------ */
 /* Images & disks                                                      */

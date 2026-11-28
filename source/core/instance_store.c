@@ -125,6 +125,8 @@ static const KeyDef k_keys[] = {
     { "height",                  F_INT,  offsetof(NxStoredInstance, config.height),                0 },
     { "dpi",                     F_INT,  offsetof(NxStoredInstance, config.dpi),                   0 },
     { "profile",                 F_INT,  offsetof(NxStoredInstance, config.profile),               0 },
+    { "backend",                 F_INT,  offsetof(NxStoredInstance, config.backend),               0 },
+    { "adb_ip",                  F_STR,  offsetof(NxStoredInstance, config.adb_ip),                 64 },
     { "headless",                F_BOOL, offsetof(NxStoredInstance, config.headless),              0 },
     { "enable_adb",              F_BOOL, offsetof(NxStoredInstance, config.enable_adb),            0 },
     { "treo_mode",               F_BOOL, offsetof(NxStoredInstance, config.treo_mode),             0 },
@@ -139,6 +141,8 @@ static const KeyDef k_keys[] = {
     { "qmp_port",                F_INT,  offsetof(NxStoredInstance, qmp_port),                     0 },
     { "restart_count",           F_INT,  offsetof(NxStoredInstance, restart_count),                0 },
     { "install_pending",         F_BOOL, offsetof(NxStoredInstance, install_pending),              0 },
+    { "vm_guid",                 F_STR,  offsetof(NxStoredInstance, vm_guid),                      48 },
+    { "guest_ip",                F_STR,  offsetof(NxStoredInstance, guest_ip),                     64 },
 };
 
 static const char *jp_skip_ws(const char *p, const char *end)
@@ -344,6 +348,10 @@ static void jp_instance(const char *s, const char *end, NxStoredInstance *it)
 {
     memset(it, 0, sizeof *it);
     it->config.daily_restart_hour = -1;         /* safe default when absent */
+    /* v2 files have no backend field: their qcow2 disks are QEMU-only, so
+     * missing backend -> QEMU (never auto-upgrade an old instance to
+     * Hyper-V; only NEW instances get the resolved default). */
+    it->config.backend = NEXUS_BACKEND_QEMU;
 
     for (size_t k = 0; k < sizeof k_keys / sizeof k_keys[0]; k++) {
         const KeyDef *kd = &k_keys[k];
@@ -394,6 +402,14 @@ static int jp_document(const char *json, size_t len, NxStore *st)
     if (v) {
         long l = 0;
         if (jp_int(v, end, &l) && l > 0) st->next_id = (int)l;
+    }
+    v = jp_find_key(json, end, "default_backend");
+    if (v) {
+        long l = 0;
+        if (jp_int(v, end, &l) && (l == NEXUS_BACKEND_AUTO ||
+                                   l == NEXUS_BACKEND_QEMU ||
+                                   l == NEXUS_BACKEND_HYPERV))
+            st->default_backend = (int)l;
     }
     v = jp_find_key(json, end, "default_iso");
     if (v) (void)jp_string(v, end, st->default_iso, sizeof st->default_iso);
@@ -486,6 +502,29 @@ static bool store_repair(NxStore *st)
         st->next_id <= max_id) {
         st->next_id = (max_id < id_ceiling) ? max_id + 1 : id_ceiling;
         changed = true;
+    }
+
+    /* --- backends ---------------------------------------------------- */
+    /* Two DIFFERENT rules here:
+     *   store default_backend: AUTO(0) is a legal persisted value (it
+     *     means "resolve per OS at create time"), so it is never touched;
+     *     only garbage -> AUTO.
+     *   instance backend: AUTO is a creation-time value only and must
+     *     never sit in a persisted instance (a hand-edited 0 or garbage
+     *     would be re-resolved on every load, flipping the instance
+     *     between engines). Invalid -> QEMU. */
+    if (st->default_backend != NEXUS_BACKEND_AUTO &&
+        st->default_backend != NEXUS_BACKEND_QEMU &&
+        st->default_backend != NEXUS_BACKEND_HYPERV) {
+        st->default_backend = NEXUS_BACKEND_AUTO;
+        changed = true;
+    }
+    for (int i = 0; i < st->count; i++) {
+        int *be = &st->items[i].config.backend;
+        if (*be != NEXUS_BACKEND_QEMU && *be != NEXUS_BACKEND_HYPERV) {
+            *be = NEXUS_BACKEND_QEMU;
+            changed = true;
+        }
     }
 
     /* --- ports ------------------------------------------------------ */
@@ -594,6 +633,7 @@ static int emit_instance(SB *sb, const NxStoredInstance *it)
     EMIT_INT (sb, "height",                   c->height);
     EMIT_INT (sb, "dpi",                      c->dpi);
     EMIT_INT (sb, "profile",                  (int)c->profile);
+    EMIT_INT (sb, "backend",                  c->backend);
     EMIT_BOOL(sb, "headless",                 c->headless);
     EMIT_BOOL(sb, "enable_adb",               c->enable_adb);
     EMIT_BOOL(sb, "treo_mode",                c->treo_mode);
@@ -603,11 +643,14 @@ static int emit_instance(SB *sb, const NxStoredInstance *it)
     EMIT_INT (sb, "keep_alive_interval_sec",  c->keep_alive_interval_sec);
     EMIT_INT (sb, "daily_restart_hour",       c->daily_restart_hour);
     EMIT_INT (sb, "max_restarts",             c->max_restarts);
+    EMIT_STR (sb, "adb_ip",                   c->adb_ip);
     EMIT_INT (sb, "adb_port",                 it->adb_port);
     EMIT_INT (sb, "vnc_port",                 it->vnc_port);
     EMIT_INT (sb, "qmp_port",                 it->qmp_port);
     EMIT_INT (sb, "restart_count",            it->restart_count);
     EMIT_BOOL(sb, "install_pending",          it->install_pending);
+    EMIT_STR (sb, "vm_guid",                  it->vm_guid);
+    EMIT_STR (sb, "guest_ip",                 it->guest_ip);
     return sb_puts(sb, "}");
 }
 
@@ -624,6 +667,8 @@ static char *store_emit(const NxStore *st, size_t *out_len)
 
     if (sb_puts(&sb, "{\"next_id\":") < 0 ||
         sb_puti(&sb, st->next_id) < 0 ||
+        sb_puts(&sb, ",\"default_backend\":") < 0 ||
+        sb_puti(&sb, st->default_backend) < 0 ||
         sb_puts(&sb, ",\"default_iso\":\"") < 0 ||
         sb_putesc(&sb, st->default_iso) < 0 ||
         sb_puts(&sb, "\",\"instances\":[") < 0)

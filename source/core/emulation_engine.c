@@ -23,6 +23,7 @@
 #include "qmp_client.h"
 #include "instance_store.h"
 #include "qemu_launcher.h"
+#include "hyperv_backend.h"
 #include "watchdog.h"
 #include "adb_integration.h"
 
@@ -31,6 +32,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <limits.h>
+#include <inttypes.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -47,7 +49,8 @@
 
 static int  stop_instance_internal(int id, bool force);
 static int  ensure_adb(int id);
-static int  input_port_for(int id, const char *macro_line, int *port_out);
+static int  input_serial_for(int id, const char *macro_line,
+                             char *serial_out, int serial_len);
 
 /* ------------------------------------------------------------------ */
 /* Runtime state                                                       */
@@ -217,6 +220,8 @@ static void fill_info(const NxStoredInstance *st, NxRuntime *rt,
     out->adb_port = st->adb_port;
     out->vnc_port = st->vnc_port;
     out->qmp_port = st->qmp_port;
+    nx_strlcpy(out->vm_guid, st->vm_guid, sizeof(out->vm_guid));
+    nx_strlcpy(out->guest_ip, st->guest_ip, sizeof(out->guest_ip));
 
     if (rt && rt->pid > 0) {
         /* Sample metrics through a REAL process handle.  Windows needs
@@ -265,16 +270,32 @@ static void fill_info(const NxStoredInstance *st, NxRuntime *rt,
         nx_strlcpy(out->last_error, rt->last_error,
                    sizeof(out->last_error));
     } else {
-        /* Not running: still surface the recorded state and reason so a
-         * FAILED start (state ERROR, pid 0) is not silently reported as
-         * a clean STOPPED with no last_error - the CLI explains engine
-         * failures through info.last_error.  With pid == 0 only STOPPED
-         * / STARTING / ERROR are observable (stop clears pid and sets
-         * STOPPED atomically under g_lock). */
+        /* Not running (or running without a resolvable pid): still
+         * surface the recorded state and reason so a FAILED start
+         * (state ERROR, pid 0) is not silently reported as a clean
+         * STOPPED with no last_error - the CLI explains engine failures
+         * through info.last_error.  With pid == 0 only STOPPED /
+         * STARTING / ERROR are observable for QEMU (stop clears pid and
+         * sets STOPPED atomically under g_lock); a Hyper-V instance may
+         * legitimately sit here as RUNNING/PAUSED when its vmwp.exe pid
+         * could not be resolved (degraded crash supervision). */
         out->state = rt ? rt->state : NEXUS_STATE_STOPPED;
         out->restart_count = rt ? rt->restart_count : st->restart_count;
         if (rt) {
             out->last_keep_alive = rt->last_keep_alive;
+            /* A Hyper-V instance can be RUNNING/PAUSED with pid 0 (vmwp
+             * not resolved): the uptime is still real, so report it from
+             * the runtime started_at.  Metrics stay 0 - there is no
+             * process handle to sample.  QEMU never reaches this branch
+             * in a live state (pid is published before RUNNING). */
+            if (rt->state == NEXUS_STATE_RUNNING ||
+                rt->state == NEXUS_STATE_PAUSED) {
+                out->started_at = rt->started_at;
+                out->uptime_seconds = rt->started_at > 0
+                                      ? (uint64_t)difftime(time(NULL),
+                                                           rt->started_at)
+                                      : 0;
+            }
             nx_strlcpy(out->last_error, rt->last_error,
                        sizeof(out->last_error));
         }
@@ -430,6 +451,18 @@ static void sanitize_config(NexusInstanceConfig *c)
     if (c->max_restarts < 0) c->max_restarts = 0;
     if (c->profile < 0 || c->profile > 3) c->profile = NEXUS_PROFILE_BALANCED;
 
+    /* v3: backend must be concrete (store_repair also enforces this, but
+     * sanitize covers freshly built configs from the CLI/GUI). Callers
+     * hold g_lock, so the store default is read directly (no re-LOCK). */
+    if (c->backend != NEXUS_BACKEND_QEMU &&
+        c->backend != NEXUS_BACKEND_HYPERV) {
+        int def = g_store.default_backend;
+        c->backend = (def == NEXUS_BACKEND_QEMU || def == NEXUS_BACKEND_HYPERV)
+                       ? def : nexus_backend_default_for_os();
+    }
+    if (c->backend != NEXUS_BACKEND_HYPERV)
+        c->adb_ip[0] = '\0';           /* adb_ip is a Hyper-V-only hint */
+
     /* Treo mode implies the stability suite. */
     if (c->treo_mode) {
         c->auto_restart = true;
@@ -458,6 +491,145 @@ static int fail_start(NxRuntime *rt, int id, const char *msg)
     if (rt)
         notify_state(id, NEXUS_STATE_ERROR);
     return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Backend selection + Hyper-V helpers (v3)                            */
+/* ------------------------------------------------------------------ */
+
+int nexus_backend_default_for_os(void)
+{
+#ifdef _WIN32
+    return NEXUS_BACKEND_HYPERV;
+#else
+    return NEXUS_BACKEND_QEMU;
+#endif
+}
+
+const char *nexus_backend_name(int backend)
+{
+    switch (backend) {
+        case NEXUS_BACKEND_QEMU:   return "qemu";
+        case NEXUS_BACKEND_HYPERV: return "hyperv";
+        default:                   return "auto";
+    }
+}
+
+int nexus_get_default_backend(void)
+{
+    LOCK();
+    int db = g_store.default_backend;
+    UNLOCK();
+    if (db == NEXUS_BACKEND_QEMU || db == NEXUS_BACKEND_HYPERV)
+        return db;
+    return nexus_backend_default_for_os();
+}
+
+int nexus_set_default_backend(int backend)
+{
+    if (!g_initialized) return -1;
+    if (backend != NEXUS_BACKEND_AUTO &&
+        backend != NEXUS_BACKEND_QEMU &&
+        backend != NEXUS_BACKEND_HYPERV)
+        return -1;
+#ifdef _WIN32
+    if (backend == NEXUS_BACKEND_HYPERV) {
+        NxHvEnv env;
+        (void)nx_hv_env_probe(&env);        /* warm the cache for doctor */
+    }
+#endif
+    LOCK();
+    g_store.default_backend = backend;
+    nx_store_save(&g_store);
+    UNLOCK();
+    engine_log(NEXUS_LOG_INFO, "default backend set: %s",
+               nexus_backend_name(backend));
+    return 0;
+}
+
+/* Hyper-V instance paths (vhdx instead of qcow2). */
+typedef struct {
+    char instance_dir[NEXUS_MAX_PATH];
+    char disk_path[NEXUS_MAX_PATH];       /* .../disk.vhdx             */
+} NxHvPaths;
+
+static void hv_paths(int id, NxHvPaths *p)
+{
+    char ids[16];
+    nx_snfmt(ids, sizeof(ids), "%d", id);
+    nx_path_join3(p->instance_dir, NEXUS_MAX_PATH,
+                  nx_util_data_dir_raw(), "instances", ids);
+    nx_path_join(p->disk_path, NEXUS_MAX_PATH, p->instance_dir, "disk.vhdx");
+}
+
+/* VM name for a (possibly stored) instance. */
+static void hv_vm_name_of(const NxStoredInstance *st, char *out, int len)
+{
+    nx_hv_vm_name(out, len, st->id, st->config.name);
+}
+
+/* Resolve + connect the ADB endpoint for a RUNNING Hyper-V instance.
+ * Order: manual --adb-ip, MAC->IP discovery, last known guest_ip.
+ * 0 ok (serial_out filled, guest_ip persisted). */
+static int hv_connect_adb(int id, char *serial_out, int serial_len)
+{
+    if (serial_out && serial_len > 0) serial_out[0] = '\0';
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || !st->config.enable_adb ||
+        (rt->pid == 0 && rt->state != NEXUS_STATE_RUNNING)) {
+        /* Same liveness rule as keep-alive/macros/adb-rescan: a Hyper-V
+         * instance may be RUNNING with pid 0 (vmwp not resolved) - its
+         * guest is reachable on the NAT subnet all the same. */
+        UNLOCK();
+        return -1;
+    }
+    char manual[64], last_ip[64];
+    nx_strlcpy(manual, st->config.adb_ip, sizeof(manual));
+    nx_strlcpy(last_ip, st->guest_ip, sizeof(last_ip));
+    UNLOCK();
+
+    const char *host = NULL;
+    char found_ip[64] = "";
+
+    if (manual[0]) {
+        host = manual;
+    } else {
+        char mac[18];
+        nx_hv_mac_for(id, mac);
+        char sw[64] = "", veth[80] = "";
+        if (nx_hv_ensure_switch(sw, (int)sizeof(sw), veth, (int)sizeof(veth))
+                == NX_HV_OK) {
+            if (nx_hv_guest_ip(mac, veth, 5555, found_ip,
+                               (int)sizeof(found_ip)) == NX_HV_OK)
+                host = found_ip;
+        }
+        if (!host && last_ip[0])
+            host = last_ip;               /* VM booted before: reuse */
+    }
+    if (!host)
+        return -1;
+
+    char serial[64];
+    if (nx_adb_connect_host(host, 5555, serial, sizeof(serial)) != 0)
+        return -1;
+
+    /* persist the discovered guest ip (manual override stays untouched) */
+    if (found_ip[0]) {
+        LOCK();
+        NxStoredInstance *st2 = nx_store_find(&g_store, id);
+        if (st2 && strcmp(st2->guest_ip, found_ip) != 0) {
+            nx_strlcpy(st2->guest_ip, found_ip, sizeof(st2->guest_ip));
+            nx_store_save(&g_store);
+        }
+        UNLOCK();
+    }
+
+    if (serial_out && serial_len > 0)
+        nx_strlcpy(serial_out, serial, (size_t)serial_len);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -494,6 +666,38 @@ NEXUS_API int nexus_init(void)
         NxRuntime *rt = rt_alloc(st->id);
         if (!rt) break;
         rt->restart_count = st->restart_count;
+
+        if (st->config.backend == NEXUS_BACKEND_HYPERV) {
+            /* Hyper-V VMs are owned by the hv service, not by us: adopt
+             * any that are still Running/Paused and re-resolve vmwp.exe
+             * so the watchdog keeps its crash handle. */
+#ifdef _WIN32
+            char vmn[80];
+            hv_vm_name_of(st, vmn, (int)sizeof(vmn));
+            NxHvVmInfo info;
+            if (nx_hv_vm_info(vmn, &info, 0) == NX_HV_OK &&
+                (info.state == NX_HV_STATE_RUNNING ||
+                 info.state == NX_HV_STATE_PAUSED)) {
+                uint64_t vmwp = 0;
+                if (nx_hv_vmwp_pid(vmn, &vmwp) != NX_HV_OK)
+                    vmwp = 0;
+                rt->pid = vmwp;
+                rt->state = NEXUS_STATE_RUNNING;
+                rt->started_at = time(NULL); /* best effort */
+                if (!st->vm_guid[0] && info.guid[0]) {
+                    nx_strlcpy(st->vm_guid, info.guid, sizeof(st->vm_guid));
+                    nx_store_save(&g_store);
+                }
+                nx_watchdog_notify_started(st->id, vmwp);
+                char amsg[96];
+                nx_snfmt(amsg, sizeof(amsg),
+                         "adopted running Hyper-V VM (vmwp pid %llu)",
+                         (unsigned long long)vmwp);
+                engine_event_log(st->id, NEXUS_LOG_INFO, amsg);
+            }
+#endif
+            continue;
+        }
 
         uint64_t pid = read_pidfile(st->id);
         if (pid > 0) {
@@ -621,12 +825,14 @@ NEXUS_API int nexus_create_instance(const NexusInstanceConfig *cfg)
         engine_log(NEXUS_LOG_WARN, "failed to persist instances.json");
     int id = st->id;
     char name[NEXUS_MAX_NAME];
+    int backend = st->config.backend;
     nx_strlcpy(name, st->config.name, sizeof(name));
     UNLOCK();
 
     char msg[256];
-    nx_snfmt(msg, sizeof(msg), "created '%s' (adb %d, vnc %d, qmp %d)",
-             name, adb, vnc, qmp);
+    nx_snfmt(msg, sizeof(msg),
+             "created '%s' (backend %s, adb %d, vnc %d, qmp %d)",
+             name, nexus_backend_name(backend), adb, vnc, qmp);
     engine_event_log(id, NEXUS_LOG_INFO, msg);
     engine_log(NEXUS_LOG_INFO, "created instance %d '%s'", id, name);
     notify_state(id, NEXUS_STATE_STOPPED);
@@ -639,11 +845,28 @@ NEXUS_API int nexus_delete_instance(int id)
 
     LOCK();
     bool exists = nx_store_find(&g_store, id) != NULL;
+    bool is_hv = false;
+    char cfg_name[NEXUS_MAX_NAME];
+    NxStoredInstance *st0 = nx_store_find(&g_store, id);
+    if (st0) {
+        is_hv = st0->config.backend == NEXUS_BACKEND_HYPERV;
+        nx_strlcpy(cfg_name, st0->config.name, sizeof(cfg_name));
+    }
     UNLOCK();
     if (!exists) return -1;
 
     /* Stop if running (graceful). */
     stop_instance_internal(id, false);
+
+    /* Hyper-V: remove the VM registration (the VHDX dies with the
+     * instance directory below). */
+    if (is_hv) {
+#ifdef _WIN32
+        char vmn[80];
+        nx_hv_vm_name(vmn, (int)sizeof(vmn), id, cfg_name);
+        (void)nx_hv_vm_delete(vmn, true);
+#endif
+    }
 
     /* Safety: only delete directories under <data>/instances. */
     char base[NEXUS_MAX_PATH], ids[16], target[NEXUS_MAX_PATH];
@@ -693,6 +916,208 @@ NEXUS_API int nexus_delete_instance(int id)
     return 0;
 }
 
+/* Hyper-V start sequence: mirrors the QEMU flow (snapshot under lock,
+ * all slow Hyper-V/PowerShell work unlocked, re-find runtime after). */
+static int start_hyperv(int id, NxRuntime *rt)
+{
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    NexusInstanceConfig cfg = st->config;
+    bool install_boot = st->install_pending;
+    char iso_rel[NEXUS_MAX_PATH];
+    nx_strlcpy(iso_rel, g_store.default_iso, sizeof(iso_rel));
+    UNLOCK();
+
+#ifndef _WIN32
+    (void)rt;
+    (void)cfg;
+    (void)install_boot;
+    return fail_start(rt, id,
+        "Hyper-V backend requires Windows. Create with --backend qemu "
+        "on this platform.");
+#else
+    NxHvEnv env;
+    int erc = nx_hv_env_probe(&env);
+    if (erc == NX_HV_ERR_UNSUPPORTED)
+        return fail_start(rt, id,
+            "powershell.exe not found - Hyper-V backend unavailable "
+            "(use --backend qemu)");
+    if (!env.module_present)
+        return fail_start(rt, id,
+            "Hyper-V module missing - run 'nexus hyperv enable' and reboot "
+            "(or use --backend qemu)");
+    if (!env.hypervisor_present)
+        return fail_start(rt, id,
+            "Hyper-V hypervisor not running - enable virtualization in "
+            "BIOS and run 'nexus hyperv enable' (or use --backend qemu)");
+    if (!env.is_admin)
+        return fail_start(rt, id,
+            "Hyper-V requires Administrator - relaunch elevated "
+            "(or use --backend qemu)");
+
+    char sw[64] = "", veth[80] = "";
+    if (nx_hv_ensure_switch(sw, (int)sizeof(sw), veth, (int)sizeof(veth))
+            != NX_HV_OK) {
+        engine_event_log(id, NEXUS_LOG_WARN,
+            "no usable virtual switch - VM starts without network/ADB");
+    }
+
+    NxHvPaths hp;
+    hv_paths(id, &hp);
+    nx_mkdir_p(hp.instance_dir);
+    if (!nx_file_exists(hp.disk_path)) {
+        int prc = nx_hv_provision_disk(hp.disk_path, cfg.storage_gb);
+        if (prc != NX_HV_OK)
+            return fail_start(rt, id,
+                "VHDX provisioning failed (New-VHD) - check 'nexus hyperv "
+                "status' and free disk space");
+    }
+
+    char vmn[80];
+    nx_hv_vm_name(vmn, (int)sizeof(vmn), id, cfg.name);
+    char mac[18];
+    nx_hv_mac_for(id, mac);
+
+    int ex = nx_hv_vm_exists(vmn);
+    if (ex < 0)
+        engine_event_log(id, NEXUS_LOG_WARN,
+                         "could not query VM existence - assuming present");
+    if (ex == 0) {
+        char guid[48] = "";
+        int crc = nx_hv_vm_create(vmn, hp.disk_path,
+                                  sw[0] ? sw : NULL,
+                                  cfg.cpu_cores, cfg.ram_mb,
+                                  cfg.width, cfg.height, cfg.profile,
+                                  guid, (int)sizeof(guid));
+        if (crc != NX_HV_OK)
+            return fail_start(rt, id,
+                "Hyper-V VM creation failed - see 'nexus hyperv status'");
+        (void)nx_hv_set_static_mac(vmn, mac);   /* best effort */
+        if (guid[0]) {
+            LOCK();
+            NxStoredInstance *stg = nx_store_find(&g_store, id);
+            if (stg) {
+                nx_strlcpy(stg->vm_guid, guid, sizeof(stg->vm_guid));
+                nx_store_save(&g_store);
+            }
+            UNLOCK();
+        }
+        char msg[256];
+        nx_snfmt(msg, sizeof(msg),
+                 "Hyper-V VM created (Gen1, %dMB fixed, MAC %s, profile %d)",
+                 cfg.ram_mb, mac, (int)cfg.profile);
+        engine_event_log(id, NEXUS_LOG_INFO, msg);
+    } else {
+        /* re-pin tuning (cheap; ignored when the VM is running) */
+        (void)nx_hv_vm_tune(vmn, cfg.cpu_cores, cfg.ram_mb,
+                            cfg.width, cfg.height, cfg.profile);
+        (void)nx_hv_set_static_mac(vmn, mac);
+    }
+
+    /* install ISO: attach when armed, eject otherwise (Gen1 boot order
+     * is CD-first, so a detached DVD boots the installed disk). */
+    char iso_path[NEXUS_MAX_PATH] = "";
+    if (install_boot) {
+        if (!iso_rel[0])
+            return fail_start(rt, id,
+                "install pending but no ISO imported. Run: "
+                "nexus image import <android-x86.iso>");
+        if (path_is_absolute(iso_rel))
+            nx_strlcpy(iso_path, iso_rel, sizeof(iso_path));
+        else
+            nx_path_join(iso_path, sizeof(iso_path),
+                         nx_util_data_dir_raw(), iso_rel);
+        if (nx_hv_attach_iso(vmn, iso_path) != NX_HV_OK)
+            return fail_start(rt, id,
+                "failed to attach install ISO to the DVD drive");
+    } else {
+        int drc = nx_hv_detach_iso(vmn);
+        if (drc != NX_HV_OK && drc != NX_HV_ERR_NOTFOUND &&
+                drc != NX_HV_ERR_UNSUPPORTED)
+            engine_event_log(id, NEXUS_LOG_WARN,
+                             "ISO eject failed (continuing)");
+    }
+
+    uint64_t vmwp = 0;
+    int src = nx_hv_vm_start(vmn, &vmwp);
+    if (src != NX_HV_OK)
+        return fail_start(rt, id,
+            "Hyper-V Start-VM failed - see 'nexus hyperv status'");
+
+    LOCK();
+    NxRuntime *rt2 = rt_find(id);
+    if (!rt2) {
+        UNLOCK();
+        /* instance deleted during start: turn the orphan VM off */
+        (void)nx_hv_vm_force_off(vmn);
+        engine_log(NEXUS_LOG_ERROR,
+                   "start instance %d aborted: instance deleted during start",
+                   id);
+        return -1;
+    }
+    rt2->pid = vmwp;                  /* 0 = degraded crash supervision */
+    rt2->started_at = time(NULL);
+    rt2->adb_ready = false;
+    rt2->adb_serial[0] = '\0';
+    rt2->last_error[0] = '\0';
+    rt2->state = NEXUS_STATE_RUNNING;
+    UNLOCK();
+    write_pidfile(id, vmwp);
+    notify_state(id, NEXUS_STATE_RUNNING);
+
+    if (vmwp == 0)
+        engine_event_log(id, NEXUS_LOG_WARN,
+            "vmwp pid not resolved - crash auto-restart degraded until "
+            "the next restart");
+
+    if (cfg.enable_adb) {
+        char serial[64];
+        if (hv_connect_adb(id, serial, (int)sizeof(serial)) == 0) {
+            LOCK();
+            NxRuntime *rt3 = rt_find(id);
+            if (rt3) {
+                nx_strlcpy(rt3->adb_serial, serial,
+                           sizeof(rt3->adb_serial));
+                rt3->adb_ready = true;
+            }
+            UNLOCK();
+        } else {
+            engine_event_log(id, NEXUS_LOG_WARN,
+                "ADB endpoint not found yet - after Android boots run: "
+                "nexus adb-rescan <id>");
+        }
+    }
+
+    if (install_boot) {
+        LOCK();
+        NxStoredInstance *st2 = nx_store_find(&g_store, id);
+        if (st2) {
+            st2->install_pending = false;
+            nx_store_save(&g_store);
+        }
+        UNLOCK();
+        engine_event_log(id, NEXUS_LOG_INFO,
+            "install boot started from ISO - after the Android installer "
+            "finishes run: nexus restart <id> (ISO auto-ejects)");
+    }
+
+    LOCK();
+    NxRuntime *rt4 = rt_find(id);
+    uint64_t started_pid = rt4 ? rt4->pid : 0;
+    bool rt_live = (rt4 != NULL);
+    UNLOCK();
+    /* Register the watchdog entry even when vmwp stayed unresolved
+     * (pid 0): keep-alive and the daily restart do not need the pid,
+     * only crash detection is degraded - the adoption path in
+     * nexus_init() registers pid-0 runs the same way. */
+    if (rt_live)
+        nx_watchdog_notify_started(id, started_pid);
+    engine_event_log(id, NEXUS_LOG_INFO, "instance started (Hyper-V)");
+    return 0;
+#endif /* _WIN32 */
+}
+
 NEXUS_API int nexus_start_instance(int id)
 {
     if (!g_initialized) return -1;
@@ -706,7 +1131,16 @@ NEXUS_API int nexus_start_instance(int id)
         rt = rt_alloc(id);
         if (!rt) { UNLOCK(); return -1; }
     }
-    if (rt->pid > 0) { UNLOCK(); return 0; }  /* already running */
+    /* Already running / stopping?  pid > 0 covers QEMU and Hyper-V with
+     * a resolved vmwp pid.  A Hyper-V instance whose vmwp.exe pid could
+     * not be resolved runs with pid == 0, so also honor the recorded
+     * live state: re-running Start-VM on a live VM would fail and mark
+     * a RUNNING instance ERROR.  (QEMU never holds these states with
+     * pid == 0 - stop clears pid and state atomically under g_lock.) */
+    if (rt->pid > 0 ||
+        rt->state == NEXUS_STATE_RUNNING ||
+        rt->state == NEXUS_STATE_PAUSED ||
+        rt->state == NEXUS_STATE_STOPPING) { UNLOCK(); return 0; }
     if (rt->state == NEXUS_STATE_STARTING) {
         /* Another thread is mid-start for this instance (pid is published
          * only after spawn): a second concurrent spawn would leak a QEMU
@@ -728,6 +1162,9 @@ NEXUS_API int nexus_start_instance(int id)
     rt->state = NEXUS_STATE_STARTING;
     UNLOCK();
     notify_state(id, NEXUS_STATE_STARTING);
+
+    if (cfg.backend == NEXUS_BACKEND_HYPERV)
+        return start_hyperv(id, rt);
 
     NxLaunchPaths paths;
     if (nx_launch_paths(id, &paths) != 0)
@@ -918,13 +1355,34 @@ static int stop_instance_internal(int id, bool force)
     LOCK();
     NxStoredInstance *st = nx_store_find(&g_store, id);
     NxRuntime *rt = rt_find(id);
-    if (!st || !rt || rt->pid == 0) { UNLOCK(); return 0; }
+    if (!st || !rt) { UNLOCK(); return 0; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
+    if (!is_hv && rt->pid == 0) { UNLOCK(); return 0; }
+    if (is_hv && rt->pid == 0 &&
+        rt->state != NEXUS_STATE_RUNNING && rt->state != NEXUS_STATE_PAUSED &&
+        rt->state != NEXUS_STATE_STARTING) { UNLOCK(); return 0; }
+    char vmn[80] = "";
+    if (is_hv)
+        hv_vm_name_of(st, vmn, (int)sizeof(vmn));
     rt->state = NEXUS_STATE_STOPPING;
     uint64_t pid = rt->pid;
     int qmp_port = st->qmp_port;
     UNLOCK();
     notify_state(id, NEXUS_STATE_STOPPING);
 
+    if (is_hv) {
+#ifdef _WIN32
+        int hvrc = force ? nx_hv_vm_force_off(vmn)
+                         : nx_hv_vm_stop(vmn, 20);
+        if (hvrc != NX_HV_OK && hvrc != NX_HV_ERR_NOTFOUND) {
+            char smsg[96];
+            nx_snfmt(smsg, sizeof(smsg),
+                     "Hyper-V stop returned %d (enforcing)", hvrc);
+            engine_event_log(id, NEXUS_LOG_WARN, smsg);
+            (void)nx_hv_vm_force_off(vmn);
+        }
+#endif
+    } else {
     /* Graceful: ACPI powerdown via QMP first. */
     if (!force) {
         NxQmp q;
@@ -937,11 +1395,12 @@ static int stop_instance_internal(int id, bool force)
     /* Wait for exit, then enforce. */
     NxProcess h;
     memset(&h, 0, sizeof(h));
-    if (nx_proc_attach(pid, &h) == 0) {
+    if (pid > 0 && nx_proc_attach(pid, &h) == 0) {
         int grace = force ? 1000 : 8000;
         if (nx_proc_wait(&h, grace) != 1)
             nx_proc_terminate(&h, 3000);
         nx_proc_close(&h);
+    }
     }
 
     LOCK();
@@ -992,9 +1451,30 @@ NEXUS_API int nexus_pause_instance(int id)
     LOCK();
     NxStoredInstance *st = nx_store_find(&g_store, id);
     NxRuntime *rt = rt_find(id);
-    if (!st || !rt || rt->pid == 0) { UNLOCK(); return -1; }
+    if (!st || !rt) { UNLOCK(); return -1; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
+    char vmn[80];
+    if (is_hv) hv_vm_name_of(st, vmn, (int)sizeof(vmn));
     int port = st->qmp_port;
+    bool live = rt->state == NEXUS_STATE_RUNNING || rt->pid > 0;
     UNLOCK();
+    if (!live) return -1;
+
+    if (is_hv) {
+#ifdef _WIN32
+        if (nx_hv_vm_pause(vmn) != NX_HV_OK)
+            return -1;
+        LOCK();
+        NxRuntime *rt2 = rt_find(id);
+        if (rt2) rt2->state = NEXUS_STATE_PAUSED;
+        UNLOCK();
+        notify_state(id, NEXUS_STATE_PAUSED);
+        engine_event_log(id, NEXUS_LOG_INFO, "paused (Suspend-VM)");
+        return 0;
+#else
+        return -1;
+#endif
+    }
 
     NxQmp q;
     if (nx_qmp_connect(port, 1500, &q) != 0)
@@ -1019,9 +1499,30 @@ NEXUS_API int nexus_resume_instance(int id)
     LOCK();
     NxStoredInstance *st = nx_store_find(&g_store, id);
     NxRuntime *rt = rt_find(id);
-    if (!st || !rt || rt->pid == 0) { UNLOCK(); return -1; }
+    if (!st || !rt) { UNLOCK(); return -1; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
+    char vmn[80];
+    if (is_hv) hv_vm_name_of(st, vmn, (int)sizeof(vmn));
     int port = st->qmp_port;
+    bool paused = rt->state == NEXUS_STATE_PAUSED;
     UNLOCK();
+    if (!paused) return -1;
+
+    if (is_hv) {
+#ifdef _WIN32
+        if (nx_hv_vm_resume(vmn) != NX_HV_OK)
+            return -1;
+        LOCK();
+        NxRuntime *rt2 = rt_find(id);
+        if (rt2) rt2->state = NEXUS_STATE_RUNNING;
+        UNLOCK();
+        notify_state(id, NEXUS_STATE_RUNNING);
+        engine_event_log(id, NEXUS_LOG_INFO, "resumed (Resume-VM)");
+        return 0;
+#else
+        return -1;
+#endif
+    }
 
     NxQmp q;
     if (nx_qmp_connect(port, 1500, &q) != 0)
@@ -1046,7 +1547,20 @@ NEXUS_API int nexus_restart_instance(int id)
 
     LOCK();
     NxRuntime *rt = rt_find(id);
-    bool was_running = rt && rt->pid > 0;
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    bool was_running;
+    if (st && st->config.backend == NEXUS_BACKEND_HYPERV) {
+        /* Hyper-V may run with pid 0 (vmwp unresolved): a live VM is
+         * recognized by its state, mirroring the guard in
+         * stop_instance_internal.  Without this, restart would skip the
+         * stop and re-run Start-VM on the live VM (which fails and
+         * corrupts the state to ERROR). */
+        was_running = rt && (rt->pid > 0 ||
+                             rt->state == NEXUS_STATE_RUNNING ||
+                             rt->state == NEXUS_STATE_PAUSED);
+    } else {
+        was_running = rt && rt->pid > 0;
+    }
     if (rt) rt->restart_count++;
     UNLOCK();
 
@@ -1088,6 +1602,22 @@ NEXUS_API int nexus_clone_instance(int src_id, const char *new_name)
     if (id < 0) return -1;
 
     /* Copy the disk so the clone boots the same system. */
+    if (cfg.backend == NEXUS_BACKEND_HYPERV) {
+        NxHvPaths sp, dp;
+        hv_paths(src_id, &sp);
+        hv_paths(id, &dp);
+        if (nx_file_exists(sp.disk_path) &&
+            nx_copy_file(sp.disk_path, dp.disk_path) == 0) {
+            LOCK();
+            NxStoredInstance *ns = nx_store_find(&g_store, id);
+            if (ns) {
+                ns->install_pending = false;
+                nx_store_save(&g_store);
+            }
+            UNLOCK();
+            engine_event_log(id, NEXUS_LOG_INFO, "disk cloned from parent");
+        }
+    } else {
     NxLaunchPaths sp, dp;
     if (nx_launch_paths(src_id, &sp) == 0 && nx_launch_paths(id, &dp) == 0 &&
         nx_file_exists(sp.disk_path)) {
@@ -1101,6 +1631,7 @@ NEXUS_API int nexus_clone_instance(int src_id, const char *new_name)
             UNLOCK();
             engine_event_log(id, NEXUS_LOG_INFO, "disk cloned from parent");
         }
+    }
     }
     engine_event_log(id, NEXUS_LOG_INFO, "cloned from instance");
     return id;
@@ -1239,21 +1770,23 @@ NEXUS_API int nexus_keep_alive_now(int id)
     LOCK();
     NxStoredInstance *st = nx_store_find(&g_store, id);
     NxRuntime *rt = rt_find(id);
-    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+    if (!st || !rt || !st->config.enable_adb ||
+        (rt->pid == 0 && rt->state != NEXUS_STATE_RUNNING)) {
         UNLOCK();
         return -1;
     }
-    int port = st->adb_port;
     UNLOCK();
 
     if (ensure_adb(id) != 0) return -1;
-    int rc = nx_input_keep_alive(port, 0);
-
     LOCK();
     rt = rt_find(id);
+    char serial[64];
+    bool ready = rt && rt->adb_ready;
+    if (ready) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
     if (rt) rt->last_keep_alive = time(NULL);
     UNLOCK();
-    return rc;
+    if (!ready) return -1;
+    return nx_input_keep_alive_serial(serial, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1350,6 +1883,20 @@ NEXUS_API int nexus_image_prepare_disk(int id)
     NexusInstanceConfig cfg = st->config;
     UNLOCK();
 
+    if (cfg.backend == NEXUS_BACKEND_HYPERV) {
+#ifdef _WIN32
+        NxHvPaths hp;
+        hv_paths(id, &hp);
+        nx_mkdir_p(hp.instance_dir);
+        if (nx_file_exists(hp.disk_path))
+            return 0;
+        return nx_hv_provision_disk(hp.disk_path, cfg.storage_gb) == NX_HV_OK
+               ? 0 : -1;
+#else
+        return -1;
+#endif
+    }
+
     NxLaunchPaths p;
     if (nx_launch_paths(id, &p) != 0) return -1;
     return nx_launch_provision(&p, &cfg);
@@ -1380,7 +1927,22 @@ NEXUS_API int nexus_screenshot(int id, const char *png_path)
     NxStoredInstance *st = nx_store_find(&g_store, id);
     if (!st) { UNLOCK(); return -1; }
     int port = st->qmp_port;
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
     UNLOCK();
+
+    if (is_hv) {
+        /* No QMP on Hyper-V: capture through ADB (adb exec-out screencap
+         * -p writes the PNG binary-safe straight to the file). */
+        if (ensure_adb(id) != 0) return -1;
+        LOCK();
+        NxRuntime *rt = rt_find(id);
+        char serial[64];
+        bool ready = rt && rt->adb_ready;
+        if (ready) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
+        UNLOCK();
+        if (!ready) return -1;
+        return nx_adb_screencap_serial(serial, png_path, 30000);
+    }
 
     NxQmp q;
     if (nx_qmp_connect(port, 2000, &q) != 0)
@@ -1393,21 +1955,48 @@ NEXUS_API int nexus_screenshot(int id, const char *png_path)
     return rc;
 }
 
-/* Ensure ADB connection for an instance; caches serial in runtime. */
+/* Ensure ADB connection for an instance; caches serial in runtime.
+ * QEMU:    adb connect 127.0.0.1:<adb_port> (host-side forward).
+ * Hyper-V: adb connect <guest-ip>:5555 (NAT subnet, discovered by MAC
+ *          or the manual --adb-ip override). */
 static int ensure_adb(int id)
 {
     LOCK();
     NxStoredInstance *st = nx_store_find(&g_store, id);
     NxRuntime *rt = rt_find(id);
-    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+    if (!st || !rt || !st->config.enable_adb) {
         UNLOCK();
         return -1;
     }
     if (rt->adb_ready) { UNLOCK(); return 0; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
     int port = st->adb_port;
     UNLOCK();
 
-    char serial[32];
+    if (is_hv) {
+        char serial[64];
+        if (hv_connect_adb(id, serial, (int)sizeof(serial)) != 0)
+            return -1;
+        LOCK();
+        rt = rt_find(id);
+        /* Hyper-V may be RUNNING with pid 0 (vmwp unresolved) - cache
+         * the serial all the same, or every later adb command would
+         * re-run the full ~10 s endpoint discovery. */
+        if (rt && (rt->pid > 0 || rt->state == NEXUS_STATE_RUNNING)) {
+            nx_strlcpy(rt->adb_serial, serial, sizeof(rt->adb_serial));
+            rt->adb_ready = true;
+        }
+        UNLOCK();
+        return 0;
+    }
+
+    /* QEMU path: the VM process must be alive to have the forward. */
+    LOCK();
+    rt = rt_find(id);
+    if (!rt || rt->pid == 0) { UNLOCK(); return -1; }
+    UNLOCK();
+
+    char serial[64];
     if (nx_adb_connect(port, serial, sizeof(serial)) != 0)
         return -1;
 
@@ -1456,44 +2045,53 @@ NEXUS_API int nexus_install_apk(int id, const char *apk_path)
 {
     if (!g_initialized || !apk_path || !nx_file_exists(apk_path))
         return -1;
-    LOCK();
-    NxStoredInstance *st = nx_store_find(&g_store, id);
-    if (!st) { UNLOCK(); return -1; }
-    int port = st->adb_port;
-    UNLOCK();
 
     if (ensure_adb(id) != 0) return -1;
-    return nx_adb_install(port, apk_path, 60000);
+    LOCK();
+    NxRuntime *rt = rt_find(id);
+    char serial[64];
+    bool ready = rt && rt->adb_ready;
+    if (ready) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
+    UNLOCK();
+    if (!ready) return -1;
+    return nx_adb_install_serial(serial, apk_path, 60000);
 }
 
 NEXUS_API int nexus_uninstall_app(int id, const char *package)
 {
     if (!g_initialized || !package) return -1;
-    LOCK();
-    NxStoredInstance *st = nx_store_find(&g_store, id);
-    if (!st) { UNLOCK(); return -1; }
-    int port = st->adb_port;
-    UNLOCK();
 
     if (ensure_adb(id) != 0) return -1;
-    return nx_adb_uninstall(port, package);
+    LOCK();
+    NxRuntime *rt = rt_find(id);
+    char serial[64];
+    bool ready = rt && rt->adb_ready;
+    if (ready) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
+    UNLOCK();
+    if (!ready) return -1;
+    return nx_adb_uninstall_serial(serial, package);
 }
 
 /* ------------------------------------------------------------------ */
 /* Input injection (ADB-backed, macro-aware)                          */
 /* ------------------------------------------------------------------ */
 
-/* Resolve adb port for a RUNNING instance; append macro line if recording */
-static int input_port_for(int id, const char *macro_line, int *port_out)
+/* Resolve the ADB serial for a RUNNING instance; append macro line if
+ * recording. Works for both backends (serial is 127.0.0.1:port for QEMU,
+ * guest-ip:5555 for Hyper-V). */
+static int input_serial_for(int id, const char *macro_line,
+                            char *serial_out, int serial_len)
 {
+    if (ensure_adb(id) != 0) return -1;
+
     LOCK();
     NxStoredInstance *st = nx_store_find(&g_store, id);
     NxRuntime *rt = rt_find(id);
-    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+    if (!st || !rt || !st->config.enable_adb || !rt->adb_ready) {
         UNLOCK();
         return -1;
     }
-    *port_out = st->adb_port;
+    nx_strlcpy(serial_out, rt->adb_serial, (size_t)serial_len);
     bool rec = (g_recording_id == id);
     uint64_t now_ms = nx_time_ms();
     UNLOCK();
@@ -1504,62 +2102,60 @@ static int input_port_for(int id, const char *macro_line, int *port_out)
                          ? now_ms - g_rec_start_ms : 0;
         nx_snfmt(line, sizeof(line), "%llu %s",
                  (unsigned long long)delta, macro_line);
-        nx_macro_save_event(*port_out, line);
+        nx_macro_save_event_serial(serial_out, line);
     }
     return 0;
 }
 
 NEXUS_API int nexus_input_tap(int id, int x, int y)
 {
-    int port;
+    char serial[64];
     char ml[64];
     nx_snfmt(ml, sizeof(ml), "tap %d %d", x, y);
-    if (input_port_for(id, ml, &port) != 0) return -1;
-    if (ensure_adb(id) != 0) return -1;
-    return nx_input_tap_port(port, x, y);
+    if (input_serial_for(id, ml, serial, (int)sizeof(serial)) != 0) return -1;
+    return nx_input_tap_serial(serial, x, y);
 }
 
 NEXUS_API int nexus_input_swipe(int id, int x1, int y1, int x2, int y2,
                                 int dur_ms)
 {
-    int port;
+    char serial[64];
     char ml[96];
     nx_snfmt(ml, sizeof(ml), "swipe %d %d %d %d %d", x1, y1, x2, y2, dur_ms);
-    if (input_port_for(id, ml, &port) != 0) return -1;
-    if (ensure_adb(id) != 0) return -1;
-    return nx_input_swipe_port(port, x1, y1, x2, y2, dur_ms);
+    if (input_serial_for(id, ml, serial, (int)sizeof(serial)) != 0) return -1;
+    return nx_input_swipe_serial(serial, x1, y1, x2, y2, dur_ms);
 }
 
 NEXUS_API int nexus_input_key(int id, int keycode)
 {
-    int port;
+    char serial[64];
     char ml[48];
     nx_snfmt(ml, sizeof(ml), "key %d", keycode);
-    if (input_port_for(id, ml, &port) != 0) return -1;
-    if (ensure_adb(id) != 0) return -1;
-    return nx_input_key_port(port, keycode);
+    if (input_serial_for(id, ml, serial, (int)sizeof(serial)) != 0) return -1;
+    return nx_input_key_serial(serial, keycode);
 }
 
 NEXUS_API int nexus_input_text(int id, const char *text)
 {
     if (!text) return -1;
-    int port;
+    char serial[64];
     char ml[1100];
     nx_snfmt(ml, sizeof(ml), "text %s", text);
-    if (input_port_for(id, ml, &port) != 0) return -1;
-    if (ensure_adb(id) != 0) return -1;
-    return nx_input_text_port(port, text);
+    if (input_serial_for(id, ml, serial, (int)sizeof(serial)) != 0) return -1;
+    return nx_input_text_serial(serial, text);
 }
 
 NEXUS_API int nexus_set_location(int id, double lat, double lon)
 {
-    LOCK();
-    NxStoredInstance *st = nx_store_find(&g_store, id);
-    if (!st) { UNLOCK(); return -1; }
-    int port = st->adb_port;
-    UNLOCK();
     if (ensure_adb(id) != 0) return -1;
-    return nx_adb_set_location(port, lat, lon);
+    LOCK();
+    NxRuntime *rt = rt_find(id);
+    char serial[64];
+    bool ready = rt && rt->adb_ready;
+    if (ready) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
+    UNLOCK();
+    if (!ready) return -1;
+    return nx_adb_set_location_serial(serial, lat, lon);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1571,16 +2167,25 @@ NEXUS_API int nexus_macro_record_start(int id)
     LOCK();
     NxStoredInstance *st = nx_store_find(&g_store, id);
     NxRuntime *rt = rt_find(id);
-    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+    if (!st || !rt || !st->config.enable_adb ||
+        (rt->pid == 0 && rt->state != NEXUS_STATE_RUNNING)) {
         UNLOCK();
         return -1;
     }
-    int port = st->adb_port;
     UNLOCK();
+
+    if (ensure_adb(id) != 0) return -1;
+    LOCK();
+    rt = rt_find(id);
+    char serial[64];
+    bool ready = rt && rt->adb_ready;
+    if (ready) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
+    UNLOCK();
+    if (!ready) return -1;
 
     g_recording_id = id;
     g_rec_start_ms = nx_time_ms();
-    return nx_macro_save_start(port);
+    return nx_macro_save_start_serial(serial);
 }
 
 NEXUS_API int nexus_macro_record_stop(int id, const char *save_name)
@@ -1595,14 +2200,182 @@ NEXUS_API int nexus_macro_play(int id, const char *macro_name, int repeat)
     LOCK();
     NxStoredInstance *st = nx_store_find(&g_store, id);
     NxRuntime *rt = rt_find(id);
-    if (!st || !rt || rt->pid == 0 || !st->config.enable_adb) {
+    if (!st || !rt || !st->config.enable_adb ||
+        (rt->pid == 0 && rt->state != NEXUS_STATE_RUNNING)) {
         UNLOCK();
         return -1;
     }
-    int port = st->adb_port;
     UNLOCK();
     if (ensure_adb(id) != 0) return -1;
-    return nx_macro_play(port, macro_name, repeat);
+
+    LOCK();
+    rt = rt_find(id);
+    char serial[64];
+    bool ready = rt && rt->adb_ready;
+    if (ready) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
+    UNLOCK();
+    if (!ready) return -1;
+    return nx_macro_play_serial(serial, macro_name, repeat);
+}
+
+/* ------------------------------------------------------------------ */
+/* v3 public API: console / ISO / ADB rescan / Hyper-V                 */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_console_open(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
+    char vmn[80], guid[48];
+    if (is_hv) {
+        hv_vm_name_of(st, vmn, (int)sizeof(vmn));
+        nx_strlcpy(guid, st->vm_guid, sizeof(guid));
+    }
+    int vnc_port = st->vnc_port;
+    UNLOCK();
+
+    if (!is_hv) {
+        engine_log(NEXUS_LOG_INFO,
+                   "console: QEMU backend - VNC 127.0.0.1:%d", vnc_port);
+        return 0;
+    }
+#ifdef _WIN32
+    int rc = nx_hv_open_console(vmn, guid);
+    if (rc != NX_HV_OK) {
+        engine_log(NEXUS_LOG_ERROR,
+                   "vmconnect not found - install Hyper-V management tools");
+        return -1;
+    }
+    engine_event_log(id, NEXUS_LOG_INFO, "vmconnect console opened");
+    return 0;
+#else
+    (void)vmn; (void)guid;
+    return -1;
+#endif
+}
+
+NEXUS_API int nexus_iso_eject(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
+    char vmn[80];
+    if (is_hv) hv_vm_name_of(st, vmn, (int)sizeof(vmn));
+    UNLOCK();
+
+    if (!is_hv) {
+        engine_log(NEXUS_LOG_INFO,
+                   "ISO eject is Hyper-V only (QEMU boots disk directly)");
+        return 0;
+    }
+#ifdef _WIN32
+    int rc = nx_hv_detach_iso(vmn);
+    if (rc == NX_HV_OK) {
+        engine_event_log(id, NEXUS_LOG_INFO, "install ISO ejected");
+        return 0;
+    }
+    if (rc == NX_HV_ERR_NOTFOUND)
+        return 0;                      /* VM or drive absent: nothing to do */
+    return -1;
+#else
+    (void)vmn;
+    return -1;
+#endif
+}
+
+NEXUS_API int nexus_adb_rescan(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt) { UNLOCK(); return -1; }
+    if (!st->config.enable_adb) { UNLOCK(); return -1; }
+    if (rt->pid == 0 && rt->state != NEXUS_STATE_RUNNING) { UNLOCK(); return -1; }
+    UNLOCK();
+
+    /* Force a fresh discovery: drop the cached serial, then re-ensure. */
+    LOCK();
+    rt = rt_find(id);
+    if (rt) {
+        rt->adb_ready = false;
+        rt->adb_serial[0] = '\0';
+    }
+    UNLOCK();
+
+    if (ensure_adb(id) != 0) {
+        engine_event_log(id, NEXUS_LOG_WARN,
+            "ADB rescan failed - is 'ADB over network' enabled in the "
+            "guest developer options?");
+        return -1;
+    }
+    engine_event_log(id, NEXUS_LOG_INFO, "ADB endpoint rediscovered");
+    return 0;
+}
+
+NEXUS_API int nexus_hyperv_status(char *report, int report_len)
+{
+    if (!report || report_len <= 0) return -1;
+    report[0] = '\0';
+#ifdef _WIN32
+    return nx_hv_doctor(report, report_len);
+#else
+    nx_snfmt(report, report_len,
+             "Hyper-V backend: Windows only (this build runs on Linux).\r\n");
+    return 0;
+#endif
+}
+
+NEXUS_API int nexus_hyperv_enable(char *out, int out_len)
+{
+#ifdef _WIN32
+    int rc = nx_hv_enable(out, out_len);
+    engine_log(NEXUS_LOG_INFO, "Hyper-V enablement requested (rc=%d)", rc);
+    return rc == NX_HV_OK ? 0 : -1;
+#else
+    if (out && out_len > 0)
+        nx_snfmt(out, out_len, "Hyper-V is only available on Windows.\r\n");
+    return -1;
+#endif
+}
+
+NEXUS_API int nexus_hyperv_cleanup(void)
+{
+    if (!g_initialized) return -1;
+#ifdef _WIN32
+    NxHvVmInfo vms[64];
+    int n = nx_hv_vm_list_all(vms, 64);
+    if (n < 0) return -1;
+
+    char expected[NEXUS_MAX_INSTANCES][80];
+    int en = 0;
+    LOCK();
+    for (int i = 0; i < g_store.count && en < NEXUS_MAX_INSTANCES; i++)
+        nx_hv_vm_name(expected[en++], 80,
+                      g_store.items[i].id, g_store.items[i].config.name);
+    UNLOCK();
+
+    int removed = 0;
+    for (int i = 0; i < n; i++) {
+        bool known = false;
+        for (int j = 0; j < en && !known; j++)
+            known = strcmp(vms[i].name, expected[j]) == 0;
+        if (known) continue;
+        if (nx_hv_vm_delete(vms[i].name, true) == NX_HV_OK) {
+            engine_log(NEXUS_LOG_INFO,
+                       "hyperv cleanup: removed orphan VM %s", vms[i].name);
+            removed++;
+        }
+    }
+    return removed;
+#else
+    return 0;
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -1653,6 +2426,15 @@ NEXUS_API int nexus_doctor(char *report, int report_len)
     if (!report || report_len <= 0) return -1;
     int mask = nx_launch_doctor(report, report_len);
 
+#ifdef _WIN32
+    /* v3: the Hyper-V environment decides the default backend's health. */
+    {
+        char hvrep[4096];
+        nx_hv_doctor(hvrep, (int)sizeof(hvrep));
+        nx_strlcat(report, hvrep, (size_t)report_len);
+    }
+#endif
+
     char adb_exe[NEXUS_MAX_PATH];
     bool adb_ok = nx_adb_available(adb_exe, sizeof(adb_exe));
 
@@ -1660,12 +2442,15 @@ NEXUS_API int nexus_doctor(char *report, int report_len)
     nx_snfmt(tail, sizeof(tail),
              "  [%s] adb             : %s\r\n"
              "  [OK ] data directory : %s\r\n"
+             "  default backend      : %s%s\r\n"
              "  instances stored     : %d\r\n"
              "  default ISO          : %s\r\n"
              "  manager version      : v%s\r\n",
              adb_ok ? "OK " : "X  ",
              adb_ok ? adb_exe : "not found (install platform-tools)",
              nx_util_data_dir_raw(),
+             nexus_backend_name(nexus_get_default_backend()),
+             g_store.default_backend == NEXUS_BACKEND_AUTO ? " (auto)" : "",
              g_initialized ? g_store.count : 0,
              g_store.default_iso[0] ? g_store.default_iso
                                     : "(none - run: nexus image import)",

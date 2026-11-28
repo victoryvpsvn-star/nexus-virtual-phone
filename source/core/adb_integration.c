@@ -192,7 +192,7 @@ static char g_adb_exe[NEXUS_MAX_PATH] = {0};
 static bool s_adb_scanned = false;  /* one-shot resolution guard (header) */
 
 static bool     g_rec_active   = false;  /* recording in progress          */
-static int      g_rec_port     = -1;     /* port being recorded            */
+static char     g_rec_key[NX_ADB_SERIAL_MAX]; /* serial being recorded     */
 static char    *g_rec_buf      = NULL;   /* growable event buffer          */
 static size_t   g_rec_len      = 0;      /* bytes used                     */
 static size_t   g_rec_cap      = 0;      /* bytes allocated                */
@@ -733,21 +733,60 @@ int nx_adb_connect(int port, char *serial_out, int serial_len)
     return -1;
 }
 
+int nx_adb_connect_host(const char *host, int port, char *serial_out,
+                        int serial_len)
+{
+    if (serial_out && serial_len > 0) serial_out[0] = '\0';
+    if (!host || !host[0]) return -1;
+
+    char addr[NX_ADB_SERIAL_MAX];
+    if (nx_snfmt(addr, (int)sizeof(addr), "%s:%d", host, port) >=
+        (int)sizeof(addr))
+        return -1;
+    if (!g_adb_exe[0])
+        (void)nx_adb_init();
+    if (!g_adb_exe[0])
+        return -1;
+
+    for (int attempt = 0; attempt < NX_ADB_CONNECT_ATTEMPTS; attempt++) {
+        char *cargv[4];
+        cargv[0] = (char *)"adb";
+        cargv[1] = (char *)"connect";
+        cargv[2] = addr;
+        cargv[3] = NULL;
+        char cout[512];
+        (void)nx__spawn_capture(cargv, cout, (int)sizeof(cout),
+                                NX_ADB_CONNECT_TIMEOUT);
+
+        char *gargs[2];
+        gargs[0] = (char *)"get-state";
+        gargs[1] = NULL;
+        char vout[256];
+        int rc = nx_adb_run(addr, gargs, vout, (int)sizeof(vout),
+                            NX_ADB_CONNECT_TIMEOUT);
+        if (rc == 0 && nx__state_ok(vout)) {
+            if (serial_out && serial_len > 0)
+                nx_strlcpy(serial_out, addr, (size_t)serial_len);
+            return 0;
+        }
+
+        if (attempt < NX_ADB_CONNECT_ATTEMPTS - 1)
+            nx__sleep_ms(1000);
+    }
+    return -1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Convenience wrappers                                                */
 /* ------------------------------------------------------------------ */
 
-int nx_adb_shell(int port, const char *shell_cmd, char *out, int out_len,
-                 int timeout_ms)
+int nx_adb_shell_serial(const char *serial, const char *shell_cmd,
+                        char *out, int out_len, int timeout_ms)
 {
     if (out && out_len > 0) out[0] = '\0';
-    if (!shell_cmd || !shell_cmd[0]) return -101;
+    if (!serial || !serial[0] || !shell_cmd || !shell_cmd[0]) return -101;
 
-    char serial[NX_ADB_SERIAL_MAX];
-    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
-        return -101;
-
-    /* cast is safe: execv() never modifies the argv strings */
+    /* cast is safe: the child gets its own copy of the argv strings */
     char *args[3];
     args[0] = (char *)"shell";
     args[1] = (char *)shell_cmd;
@@ -755,13 +794,19 @@ int nx_adb_shell(int port, const char *shell_cmd, char *out, int out_len,
     return nx_adb_run(serial, args, out, out_len, timeout_ms);
 }
 
-int nx_adb_install(int port, const char *apk_path, int timeout_ms)
+int nx_adb_shell(int port, const char *shell_cmd, char *out, int out_len,
+                 int timeout_ms)
 {
-    if (!apk_path || !apk_path[0]) return -101;
-
     char serial[NX_ADB_SERIAL_MAX];
     if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
         return -101;
+    return nx_adb_shell_serial(serial, shell_cmd, out, out_len, timeout_ms);
+}
+
+int nx_adb_install_serial(const char *serial, const char *apk_path,
+                          int timeout_ms)
+{
+    if (!serial || !serial[0] || !apk_path || !apk_path[0]) return -101;
 
     char *args[4];
     args[0] = (char *)"install";
@@ -778,13 +823,17 @@ int nx_adb_install(int port, const char *apk_path, int timeout_ms)
     return 0;
 }
 
-int nx_adb_uninstall(int port, const char *package)
+int nx_adb_install(int port, const char *apk_path, int timeout_ms)
 {
-    if (!package || !package[0]) return -101;
-
     char serial[NX_ADB_SERIAL_MAX];
     if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
         return -101;
+    return nx_adb_install_serial(serial, apk_path, timeout_ms);
+}
+
+int nx_adb_uninstall_serial(const char *serial, const char *package)
+{
+    if (!serial || !serial[0] || !package || !package[0]) return -101;
 
     char *args[3];
     args[0] = (char *)"uninstall";
@@ -800,6 +849,14 @@ int nx_adb_uninstall(int port, const char *package)
     return -1;
 }
 
+int nx_adb_uninstall(int port, const char *package)
+{
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -101;
+    return nx_adb_uninstall_serial(serial, package);
+}
+
 /* ------------------------------------------------------------------ */
 /* Input injection                                                     */
 /* ------------------------------------------------------------------ */
@@ -811,30 +868,59 @@ static int nx__input_rc(int rc)
     return (rc < 0) ? rc : -1;
 }
 
-int nx_input_tap_port(int port, int x, int y)
+int nx_input_tap_serial(const char *serial, int x, int y)
 {
     char cmd[96];
     nx_snfmt(cmd, (int)sizeof(cmd), "input tap %d %d", x, y);
-    return nx__input_rc(nx_adb_shell(port, cmd, NULL, 0, NX_ADB_INPUT_TIMEOUT));
+    return nx__input_rc(nx_adb_shell_serial(serial, cmd, NULL, 0,
+                                            NX_ADB_INPUT_TIMEOUT));
 }
 
-int nx_input_swipe_port(int port, int x1, int y1, int x2, int y2, int dur_ms)
+int nx_input_tap_port(int port, int x, int y)
+{
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -101;
+    return nx_input_tap_serial(serial, x, y);
+}
+
+int nx_input_swipe_serial(const char *serial, int x1, int y1, int x2, int y2,
+                          int dur_ms)
 {
     char cmd[160];
     nx_snfmt(cmd, (int)sizeof(cmd), "input swipe %d %d %d %d %d",
              x1, y1, x2, y2, dur_ms);
-    return nx__input_rc(nx_adb_shell(port, cmd, NULL, 0, NX_ADB_INPUT_TIMEOUT));
+    return nx__input_rc(nx_adb_shell_serial(serial, cmd, NULL, 0,
+                                            NX_ADB_INPUT_TIMEOUT));
+}
+
+int nx_input_swipe_port(int port, int x1, int y1, int x2, int y2, int dur_ms)
+{
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -101;
+    return nx_input_swipe_serial(serial, x1, y1, x2, y2, dur_ms);
+}
+
+int nx_input_key_serial(const char *serial, int keycode)
+{
+    char cmd[64];
+    nx_snfmt(cmd, (int)sizeof(cmd), "input keyevent %d", keycode);
+    return nx__input_rc(nx_adb_shell_serial(serial, cmd, NULL, 0,
+                                            NX_ADB_INPUT_TIMEOUT));
 }
 
 int nx_input_key_port(int port, int keycode)
 {
-    char cmd[64];
-    nx_snfmt(cmd, (int)sizeof(cmd), "input keyevent %d", keycode);
-    return nx__input_rc(nx_adb_shell(port, cmd, NULL, 0, NX_ADB_INPUT_TIMEOUT));
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -101;
+    return nx_input_key_serial(serial, keycode);
 }
 
-int nx_input_text_port(int port, const char *text)
+int nx_input_text_serial(const char *serial, const char *text)
 {
+    if (!serial || !serial[0]) return -101;
     if (!text || !text[0]) return -1;
     if (strlen(text) > NX_ADB_TEXT_RAW_MAX) return -1;  /* 4x worst case */
 
@@ -844,27 +930,42 @@ int nx_input_text_port(int port, const char *text)
 
     char cmd[NX_ADB_TEXT_MAX + 32];
     nx_snfmt(cmd, (int)sizeof(cmd), "input text '%s'", esc);
-    return nx__input_rc(nx_adb_shell(port, cmd, NULL, 0, NX_ADB_INPUT_TIMEOUT));
+    return nx__input_rc(nx_adb_shell_serial(serial, cmd, NULL, 0,
+                                            NX_ADB_INPUT_TIMEOUT));
+}
+
+int nx_input_text_port(int port, const char *text)
+{
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -101;
+    return nx_input_text_serial(serial, text);
+}
+
+int nx_input_keep_alive_serial(const char *serial, int action)
+{
+    if (action == 0)
+        return nx_input_swipe_serial(serial, 640, 360, 642, 360, 300);
+    /* action 1: KEYCODE_DPAD_DOWN (20) -- see "KEEP-ALIVE CHOICES" in the
+     * file header for why this and not WAKEUP/APP_SWITCH. */
+    return nx_input_key_serial(serial, 20);
 }
 
 int nx_input_keep_alive(int port, int action)
 {
-    if (action == 0)
-        return nx_input_swipe_port(port, 640, 360, 642, 360, 300);
-    /* action 1: KEYCODE_DPAD_DOWN (20) -- see "KEEP-ALIVE CHOICES" in the
-     * file header for why this and not WAKEUP/APP_SWITCH. */
-    return nx_input_key_port(port, 20);
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -101;
+    return nx_input_keep_alive_serial(serial, action);
 }
 
 /* ------------------------------------------------------------------ */
 /* Location (honest: only the emulator console works)                  */
 /* ------------------------------------------------------------------ */
 
-int nx_adb_set_location(int port, double lat, double lon)
+int nx_adb_set_location_serial(const char *serial, double lat, double lon)
 {
-    char serial[NX_ADB_SERIAL_MAX];
-    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
-        return -1;
+    if (!serial || !serial[0]) return -1;
     if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0)
         return -1;
 
@@ -891,15 +992,177 @@ int nx_adb_set_location(int port, double lat, double lon)
     return -1;
 }
 
+int nx_adb_set_location(int port, double lat, double lon)
+{
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -1;
+    return nx_adb_set_location_serial(serial, lat, lon);
+}
+
+/* ------------------------------------------------------------------ */
+/* Screenshot (Hyper-V path: adb exec-out screencap -p)                */
+/* ------------------------------------------------------------------ */
+
+int nx_adb_screencap_serial(const char *serial, const char *png_path,
+                            int timeout_ms)
+{
+    if (!serial || !serial[0] || !png_path || !png_path[0]) return -101;
+    if (!g_adb_exe[0])
+        (void)nx_adb_init();
+    if (!g_adb_exe[0]) return -101;
+
+    int eff = (timeout_ms > 0) ? timeout_ms : NX_ADB_DEFAULT_TIMEOUT;
+
+    char *args[4];
+    args[0] = (char *)"exec-out";
+    args[1] = (char *)"screencap";
+    args[2] = (char *)"-p";
+    args[3] = NULL;
+
+    /* Build "adb -s <serial> exec-out screencap -p" (7 slots incl. NULL). */
+    char *full[7];
+    int n = 0;
+    full[n++] = (char *)"adb";
+    full[n++] = (char *)"-s";
+    full[n++] = (char *)serial;
+    full[n++] = args[0];
+    full[n++] = args[1];
+    full[n++] = args[2];
+    full[n] = NULL;
+
+#ifdef _WIN32
+    /* stdout straight into the target file (PNG can be MBs - never a
+     * memory buffer). Same CreateProcessW pattern as nx__spawn_capture. */
+    wchar_t wtmp[NEXUS_MAX_PATH];
+    if (nx_utf8_to_utf16(png_path, wtmp, NEXUS_MAX_PATH) < 0) return -101;
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = (DWORD)sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    HANDLE hOut = CreateFileW(wtmp, GENERIC_WRITE,
+                              FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut == INVALID_HANDLE_VALUE) return -101;
+
+    wchar_t wcmd[NX_ADB_CMDLINE_MAX];
+    wchar_t wexe[NEXUS_MAX_PATH];
+    int rc = -101;
+    HANDLE hProc = NULL, hThread = NULL, hIn = INVALID_HANDLE_VALUE;
+    do {
+        if (nx__win_build_cmdline(g_adb_exe, full, wcmd,
+                                  NX_ADB_CMDLINE_MAX) != 0)
+            break;
+        if (nx_utf8_to_utf16(g_adb_exe, wexe, NEXUS_MAX_PATH) < 0) break;
+
+        hIn = CreateFileW(L"NUL", GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          &sa, OPEN_EXISTING, 0, NULL);
+
+        STARTUPINFOW si;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput  = (hIn != INVALID_HANDLE_VALUE) ? hIn : NULL;
+        si.hStdOutput = hOut;
+        si.hStdError  = hOut;
+
+        PROCESS_INFORMATION pi;
+        memset(&pi, 0, sizeof(pi));
+        if (!CreateProcessW(wexe, wcmd, NULL, NULL, TRUE,
+                            CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+            break;
+        hProc = pi.hProcess;
+        hThread = pi.hThread;
+        CloseHandle(hOut);
+        hOut = INVALID_HANDLE_VALUE;
+
+        DWORD w = WaitForSingleObject(hProc, (DWORD)eff);
+        if (w == WAIT_OBJECT_0) {
+            DWORD ec = 0;
+            rc = GetExitCodeProcess(hProc, &ec) ? (int)ec : -101;
+        } else if (w == WAIT_TIMEOUT) {
+            TerminateProcess(hProc, 1);
+            WaitForSingleObject(hProc, 3000);
+            rc = -100;
+        }
+    } while (0);
+
+    if (hThread) CloseHandle(hThread);
+    if (hProc) CloseHandle(hProc);
+    if (hIn != INVALID_HANDLE_VALUE) CloseHandle(hIn);
+    if (hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut);
+    if (rc != 0) DeleteFileW(wtmp);       /* half-written PNG is worse */
+    return rc;
+#else  /* POSIX */
+    int fd = open(png_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -101;
+
+    int fds_err[2];
+    if (pipe(fds_err) != 0) { close(fd); return -101; }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fd); close(fds_err[0]); close(fds_err[1]);
+        return -101;
+    }
+    if (pid == 0) {
+        close(fds_err[0]);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) { dup2(dn, STDIN_FILENO); if (dn != STDIN_FILENO) close(dn); }
+        dup2(fd, STDOUT_FILENO);
+        dup2(fds_err[1], STDERR_FILENO);
+        if (fd != STDOUT_FILENO) close(fd);
+        close(fds_err[1]);
+        execv(g_adb_exe, full);
+        _exit(127);
+    }
+    close(fd);
+    close(fds_err[1]);
+
+    /* drain stderr so adb can never block on a full pipe, then reap with
+     * a slice-based timeout (WNOHANG + 20ms sleeps). */
+    char sink[512];
+    uint64_t deadline = nx_time_ms() + (uint64_t)(eff > 0 ? eff : 0);
+    int status = 0;
+    int rc = -101;
+    for (;;) {
+        char sink2[512];
+        ssize_t r2 = read(fds_err[0], sink2, sizeof sink2);
+        (void)r2;                              /* drain; EAGAIN is fine  */
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            rc = WIFEXITED(status) ? WEXITSTATUS(status)
+                                   : 128 + WTERMSIG(status);
+            break;
+        }
+        if (r < 0) {                          /* EINTR/other: give up    */
+            rc = -101;
+            break;
+        }
+        if (nx_time_ms() >= deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            rc = -100;
+            break;
+        }
+        nx__sleep_ms(20);
+    }
+    while (read(fds_err[0], sink, sizeof sink) > 0) { /* final drain */ }
+    close(fds_err[0]);
+    if (rc != 0) unlink(png_path);
+    return rc;
+#endif
+}
+
 /* ------------------------------------------------------------------ */
 /* Macros: recording                                                   */
 /* ------------------------------------------------------------------ */
 
-int nx_macro_save_start(int port)
+int nx_macro_save_start_serial(const char *serial)
 {
-    char tmp[16];
-    if (nx__serial_from_port(port, tmp, sizeof(tmp)) != 0)
-        return -1;
+    if (!serial || !serial[0]) return -1;
 
     /* starting a new recording discards an unfinished one */
     free(g_rec_buf);
@@ -908,19 +1171,29 @@ int nx_macro_save_start(int port)
     if (!g_rec_buf) {
         g_rec_active = false;
         g_rec_len = g_rec_cap = 0;
+        g_rec_key[0] = '\0';
         return -1;
     }
     nx_strlcpy(g_rec_buf, NX_MACRO_HDR "\n", g_rec_cap);
     g_rec_len = strlen(g_rec_buf);
     g_rec_active = true;
-    g_rec_port = port;
+    nx_strlcpy(g_rec_key, serial, sizeof g_rec_key);
     g_rec_start_ms = nx_time_ms();
     return 0;
 }
 
-int nx_macro_save_event(int port, const char *line)
+int nx_macro_save_start(int port)
 {
-    if (!g_rec_active || port != g_rec_port) return -1;  /* not ours */
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -1;
+    return nx_macro_save_start_serial(serial);
+}
+
+int nx_macro_save_event_serial(const char *serial, const char *line)
+{
+    if (!g_rec_active || !serial || strcmp(serial, g_rec_key) != 0)
+        return -1;                          /* not ours */
     if (!line || !line[0]) return -1;
     if (strchr(line, '\n')) return -1;      /* one event per line, caller */
 
@@ -945,6 +1218,14 @@ int nx_macro_save_event(int port, const char *line)
     return 0;
 }
 
+int nx_macro_save_event(int port, const char *line)
+{
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -1;
+    return nx_macro_save_event_serial(serial, line);
+}
+
 int nx_macro_record_stop(const char *save_name)
 {
     if (!g_rec_active) return -1;
@@ -952,14 +1233,14 @@ int nx_macro_record_stop(const char *save_name)
 
     if (!save_name || nx_name_valid(save_name) != 0) {
         free(g_rec_buf);
-        g_rec_buf = NULL; g_rec_len = g_rec_cap = 0; g_rec_port = -1;
+        g_rec_buf = NULL; g_rec_len = g_rec_cap = 0; g_rec_key[0] = '\0';
         return -2;
     }
 
     const char *dd = nx_util_data_dir_raw();
     if (!dd || !dd[0]) {
         free(g_rec_buf);
-        g_rec_buf = NULL; g_rec_len = g_rec_cap = 0; g_rec_port = -1;
+        g_rec_buf = NULL; g_rec_len = g_rec_cap = 0; g_rec_key[0] = '\0';
         return -3;
     }
 
@@ -971,7 +1252,7 @@ int nx_macro_record_stop(const char *save_name)
     int rc = nx_write_file_atomic(path, g_rec_buf, g_rec_len);
 
     free(g_rec_buf);
-    g_rec_buf = NULL; g_rec_len = g_rec_cap = 0; g_rec_port = -1;
+    g_rec_buf = NULL; g_rec_len = g_rec_cap = 0; g_rec_key[0] = '\0';
     return (rc == 0) ? 0 : -3;
 }
 
@@ -997,15 +1278,14 @@ static int nx__macro_path(const char *name, char *path, size_t plen)
     return 0;
 }
 
-int nx_macro_play(int port, const char *macro_name, int repeat_count)
+int nx_macro_play_serial(const char *serial, const char *macro_name,
+                          int repeat_count)
 {
     char path[NEXUS_MAX_PATH];
     int prc = nx__macro_path(macro_name, path, sizeof(path));
     if (prc != 0) return prc;
 
-    char serial[16];
-    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
-        return -3;
+    if (!serial || !serial[0]) return -3;
 
     /* +2 so a file larger than the 1MB budget is DETECTED (nread > cap)
      * instead of silently playing a truncated prefix: a cut-final-line can
@@ -1105,19 +1385,19 @@ int nx_macro_play(int port, const char *macro_name, int repeat_count)
                 int irc = 0;
                 switch (ev[i].kind) {
                     case 0:
-                        irc = nx_input_tap_port(port, ev[i].v[0], ev[i].v[1]);
+                        irc = nx_input_tap_serial(serial, ev[i].v[0], ev[i].v[1]);
                         break;
                     case 1:
-                        irc = nx_input_swipe_port(port, ev[i].v[0], ev[i].v[1],
-                                                  ev[i].v[2], ev[i].v[3],
-                                                  ev[i].v[4]);
+                        irc = nx_input_swipe_serial(serial, ev[i].v[0], ev[i].v[1],
+                                                    ev[i].v[2], ev[i].v[3],
+                                                    ev[i].v[4]);
                         break;
                     case 2:
-                        irc = nx_input_key_port(port, ev[i].v[0]);
+                        irc = nx_input_key_serial(serial, ev[i].v[0]);
                         break;
                     case 3:
                         if (ev[i].text)
-                            irc = nx_input_text_port(port, ev[i].text);
+                            irc = nx_input_text_serial(serial, ev[i].text);
                         break;
                     default:
                         break;
@@ -1131,4 +1411,12 @@ int nx_macro_play(int port, const char *macro_name, int repeat_count)
     free(ev);
     free(buf);
     return rc;
+}
+
+int nx_macro_play(int port, const char *macro_name, int repeat_count)
+{
+    char serial[NX_ADB_SERIAL_MAX];
+    if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
+        return -3;
+    return nx_macro_play_serial(serial, macro_name, repeat_count);
 }

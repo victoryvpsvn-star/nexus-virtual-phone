@@ -1,6 +1,6 @@
 /*
- * Nexus Android Emulator v2.0.0 - CLI v2 (real subcommand dispatcher)
- * =====================================================================
+ * Nexus Android Emulator v3.0.0 - CLI v3 (dual backend: Hyper-V native + QEMU)
+ * ==============================================================================
  *
  * This is the honest rewrite of the v1 CLI. The v1 binary documented
  * --delete/--install/--adb flags that never existed and printed success
@@ -8,6 +8,12 @@
  * public engine API (source/core/nexus_core.h), checks every return code,
  * prints the engine's reason (instance last_error) on failure, and never
  * claims success unless the engine confirmed it.
+ *
+ * v3 keeps that contract and adds the dual-backend world: instances run
+ * either on the native Windows Hyper-V hypervisor (no QEMU download) or
+ * on QEMU (Linux default / optional Windows fallback). New commands:
+ * backend, hyperv, console, iso-eject, adb-rescan; 'create' grows
+ * --backend/--adb-ip; list/info/doctor report the backend in use.
  *
  * Entry point (exported for the whole program):
  *
@@ -72,6 +78,7 @@
 #define CLI_ADB_OUT_BUF  16384   /* nexus_adb_command output buffer     */
 #define CLI_EVENTS_BUF   16384   /* nexus_read_events output buffer     */
 #define CLI_DOCTOR_BUF   8192    /* nexus_doctor report buffer          */
+#define CLI_HYPERV_BUF   8192    /* nexus_hyperv_status/enable buffers  */
 #define CLI_CMD_MAX      2048    /* joined adb command / text length    */
 #define CLI_NOTE_BUF     8192    /* macro recording note file buffer    */
 #define CLI_IMG_MAX      64      /* images listed at once               */
@@ -250,6 +257,45 @@ static bool profile_from_str(const char *s, NexusPerfProfile *out)
     return true;
 }
 
+/* Backend selection (v3): map a CLI string to a NexusBackend value. */
+static bool backend_from_str(const char *s, int *out)
+{
+    if (!s) return false;
+    if (strcmp(s, "auto") == 0)        *out = NEXUS_BACKEND_AUTO;
+    else if (strcmp(s, "qemu") == 0)   *out = NEXUS_BACKEND_QEMU;
+    else if (strcmp(s, "hyperv") == 0) *out = NEXUS_BACKEND_HYPERV;
+    else return false;
+    return true;
+}
+
+/* Short column label for the 'nexus list' table ("hyper"/"qemu"). */
+static const char *backend_short(int backend)
+{
+    return (backend == NEXUS_BACKEND_HYPERV) ? "hyper" : "qemu";
+}
+
+/* Strict IPv4 parse: dotted quad, each octet 0-255, nothing else. When
+ * out is non-NULL the normalized address is written there. */
+static bool parse_ipv4_arg(const char *s, char *out, size_t outsz)
+{
+    int o1, o2, o3, o4;
+    char tail;
+
+    if (!s || !*s) return false;
+    for (const char *p = s; *p; p++)
+        if (!isdigit((unsigned char)*p) && *p != '.')
+            return false;
+    /* the trailing %c makes trailing garbage fail the == 4 match */
+    if (sscanf(s, "%d.%d.%d.%d%c", &o1, &o2, &o3, &o4, &tail) != 4)
+        return false;
+    if (o1 < 0 || o1 > 255 || o2 < 0 || o2 > 255 ||
+        o3 < 0 || o3 > 255 || o4 < 0 || o4 > 255)
+        return false;
+    if (out && outsz > 0)
+        snprintf(out, outsz, "%d.%d.%d.%d", o1, o2, o3, o4);
+    return true;
+}
+
 static void cli_sleep_ms(int ms)
 {
 #ifdef _WIN32
@@ -315,6 +361,7 @@ static void json_write_instance(FILE *f, const NexusInstanceInfo *inf, const cha
     fprintf(f, "%s\"id\": %d,\n", pad2, inf->id);
     fprintf(f, "%s\"state\": \"%s\",\n", pad2, state_name_json(inf->state));
     fprintf(f, "%s\"state_code\": %d,\n", pad2, (int)inf->state);
+    fprintf(f, "%s\"backend\": \"%s\",\n", pad2, nexus_backend_name(inf->config.backend));
 
     fprintf(f, "%s\"config\": {\n", pad2);
     fprintf(f, "%s\"name\": ", pad3);            json_str_out(f, inf->config.name);            fputc(',', f); fputc('\n', f);
@@ -341,6 +388,8 @@ static void json_write_instance(FILE *f, const NexusInstanceInfo *inf, const cha
     fprintf(f, "%s\"adb_port\": %d,\n", pad2, inf->adb_port);
     fprintf(f, "%s\"vnc_port\": %d,\n", pad2, inf->vnc_port);
     fprintf(f, "%s\"qmp_port\": %d,\n", pad2, inf->qmp_port);
+    fprintf(f, "%s\"vm_guid\": ", pad2); json_str_out(f, inf->vm_guid); fputc(',', f); fputc('\n', f);
+    fprintf(f, "%s\"guest_ip\": ", pad2); json_str_out(f, inf->guest_ip); fputc(',', f); fputc('\n', f);
     fprintf(f, "%s\"cpu_usage\": %.2f,\n", pad2, cpu);
     fprintf(f, "%s\"ram_usage_mb\": %llu,\n", pad2, (unsigned long long)inf->ram_usage_mb);
     fprintf(f, "%s\"uptime_seconds\": %llu,\n", pad2, (unsigned long long)inf->uptime_seconds);
@@ -432,7 +481,7 @@ static int require_info(int id, NexusInstanceInfo *inf)
 
 static void print_banner(void)
 {
-    printf("Nexus Android Emulator v%s — ultra-light Android-on-QEMU manager\n",
+    printf("Nexus Android Emulator v%s — ultra-light Android manager (Hyper-V native + QEMU)\n",
            nexus_get_version());
 }
 
@@ -459,6 +508,14 @@ static const HelpRow HELP_INST[] = {
 static const HelpRow HELP_BATCH[] = {
     { "batch start [--delay ms]", "Start all stopped instances (staggered, default 3000 ms)" },
     { "batch stop [--force]",     "Stop all running instances" },
+};
+
+static const HelpRow HELP_BACKEND[] = {
+    { "backend [auto|qemu|hyperv]",     "Show or set the default backend for new instances" },
+    { "hyperv <status|enable|cleanup>", "Hyper-V environment check, enablement (UAC), orphan cleanup" },
+    { "console <id>",                   "Open the console (Hyper-V: vmconnect; QEMU: prints the VNC address)" },
+    { "iso-eject <id>",                 "Eject the install ISO from a Hyper-V instance" },
+    { "adb-rescan <id>",                "Re-discover the Hyper-V guest ADB endpoint and reconnect" },
 };
 
 static const HelpRow HELP_CTRL[] = {
@@ -503,6 +560,8 @@ static const HelpRow HELP_OPTS[] = {
     { "--dpi N",            "Screen density, 120-640 (default 160)" },
     { "--android <ver>",    "Android version string (default 9.0)" },
     { "--profile P",        "eco | balanced | performance | treo (default balanced)" },
+    { "--backend B",        "auto | qemu | hyperv (default auto: hyperv on Windows, qemu elsewhere)" },
+    { "--adb-ip <ip>",      "Manual ADB endpoint for Hyper-V guests, e.g. 192.168.77.50" },
     { "--headless",         "Run without a VNC window" },
     { "--adb",              "Enable ADB port forwarding (default)" },
     { "--no-adb",           "Disable ADB port forwarding" },
@@ -534,6 +593,9 @@ static void print_usage_full(void)
     printf("Batch commands:\n");
     print_help_rows(sizeof(HELP_BATCH) / sizeof(HELP_BATCH[0]), HELP_BATCH);
     printf("\n");
+    printf("Backend commands (v3 - Hyper-V native or QEMU):\n");
+    print_help_rows(sizeof(HELP_BACKEND) / sizeof(HELP_BACKEND[0]), HELP_BACKEND);
+    printf("\n");
     printf("Device control and capture:\n");
     print_help_rows(sizeof(HELP_CTRL) / sizeof(HELP_CTRL[0]), HELP_CTRL);
     printf("\n");
@@ -560,6 +622,7 @@ static void print_usage_full(void)
     printf("Examples:\n");
     printf("  nexus create Pixel --cpu 4 --ram 4096 --disk 32 --res 1920x1080\n");
     printf("  nexus create Farm01 --treo --headless --keep-alive 120 --install\n");
+    printf("  nexus create HV01 --backend hyperv --adb-ip 192.168.77.50\n");
     printf("  nexus start 1\n");
     printf("  nexus list --json\n");
     printf("  nexus info 1\n");
@@ -572,8 +635,13 @@ static void print_usage_full(void)
     printf("  nexus macro stop 1 login\n");
     printf("  nexus macro play 1 login --repeat 3\n");
     printf("  nexus treo 1 on\n");
+    printf("  nexus console 1\n");
     printf("  nexus batch start --delay 2000\n");
     printf("  nexus image import ~/iso/android-x86_64-9.0-r2.iso\n");
+    printf("  nexus backend hyperv\n");
+    printf("  nexus hyperv status\n");
+    printf("  nexus iso-eject 1\n");
+    printf("  nexus adb-rescan 1\n");
     printf("  nexus delete 1 -y\n");
     printf("  nexus doctor\n");
 }
@@ -749,10 +817,60 @@ static int cmd_doctor(int nargs, char **args)
             report[--n] = '\0';
         if (n > 0) printf("%s\n\n", report);
     }
+
+    /* Backend section (v3): which hypervisor new instances will use.
+     * The QEMU checks above stay relevant for qemu-backend instances. */
+    {
+        int cur = nexus_get_default_backend();
+        int osdef = nexus_backend_default_for_os();
+        printf("Backend:\n");
+        if ((cur == NEXUS_BACKEND_QEMU || cur == NEXUS_BACKEND_HYPERV) && cur != osdef)
+            printf("  default backend: %s\n", nexus_backend_name(cur));
+        else
+            printf("  default backend: %s (auto)\n", nexus_backend_name(osdef));
+#ifdef _WIN32
+        {
+            char hv[CLI_HYPERV_BUF];
+            hv[0] = '\0';
+            /* the mask only tells which pieces are missing; the report
+             * text is what matters here - append it line by line */
+            if (nexus_hyperv_status(hv, (int)sizeof(hv)) >= 0) {
+                nx_trim(hv);
+                if (hv[0]) {
+                    char *p = hv;
+                    while (*p) {
+                        char *nl = strchr(p, '\n');
+                        char line[256];
+                        size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+                        if (ll >= sizeof(line)) ll = sizeof(line) - 1;
+                        memcpy(line, p, ll);
+                        line[ll] = '\0';
+                        nx_trim(line);
+                        if (line[0]) printf("  %s\n", line);
+                        if (!nl) break;
+                        p = nl + 1;
+                    }
+                }
+            }
+        }
+#endif
+        printf("\n");
+    }
     if ((mask & 0x3) != 0x3) {
-        return fail_err("doctor: QEMU and/or qemu-img missing - install "
-                        "QEMU, ensure both are on PATH or set "
-                        "NEXUS_TOOLS_DIR", VI_DOCTOR);
+        /* v3: QEMU tools are only REQUIRED when new instances default to
+         * the QEMU backend (Linux default, or an explicit 'nexus backend
+         * qemu'). With the Hyper-V default a missing QEMU is a note -
+         * hyper-v instances never spawn it ("zero QEMU download"); it is
+         * still needed for existing qemu-backend instances. */
+        if (nexus_get_default_backend() == NEXUS_BACKEND_HYPERV) {
+            fprintf(stderr, "note: QEMU and/or qemu-img not found - only "
+                    "needed for qemu-backend instances (the default "
+                    "backend on this machine is hyper-v)\n");
+        } else {
+            return fail_err("doctor: QEMU and/or qemu-img missing - install "
+                            "QEMU, ensure both are on PATH or set "
+                            "NEXUS_TOOLS_DIR", VI_DOCTOR);
+        }
     }
     if ((mask & 0x4) == 0)
         fprintf(stderr, "note: adb not found - input/APK commands will "
@@ -777,6 +895,9 @@ static int cmd_create(int nargs, char **args)
     int dpi = 160;
     const char *android = "9.0";
     NexusPerfProfile profile = NEXUS_PROFILE_BALANCED;
+    int backend = NEXUS_BACKEND_AUTO;
+    bool backend_auto = false;
+    char adb_ip[64] = "";
     bool treo = false;
     bool headless = false;
     bool adb_on = true;
@@ -871,6 +992,15 @@ static int cmd_create(int nargs, char **args)
                 return usage_err("nexus create: --profile expects eco | balanced | performance | treo", VI_USAGE);
             treo = (profile == NEXUS_PROFILE_TREO);
             i++;
+        } else if (strcmp(a, "--backend") == 0) {
+            if (i + 1 >= nargs || !backend_from_str(args[i + 1], &backend))
+                return usage_err("nexus create: --backend expects auto | qemu | hyperv", VI_USAGE);
+            i++;
+        } else if (strcmp(a, "--adb-ip") == 0) {
+            if (i + 1 >= nargs || !parse_ipv4_arg(args[i + 1], adb_ip, sizeof(adb_ip)))
+                return usage_err("nexus create: --adb-ip expects an IPv4 address (e.g. 192.168.77.50)",
+                                 VI_NUMBER);
+            i++;
         } else if (strcmp(a, "--headless") == 0) {
             headless = true;
         } else if (strcmp(a, "--adb") == 0) {
@@ -922,6 +1052,21 @@ static int cmd_create(int nargs, char **args)
         return usage_err(en, VI_NAME);
     }
 
+    /* Resolve the backend now: the persisted config always carries a
+     * concrete value (AUTO is never stored; v2 instances without the
+     * field stay on QEMU). An explicit 'nexus backend <x>' wins over
+     * the OS default; nexus_backend_default_for_os() is the fallback. */
+    if (backend == NEXUS_BACKEND_AUTO) {
+        backend = nexus_get_default_backend();
+        if (backend != NEXUS_BACKEND_QEMU && backend != NEXUS_BACKEND_HYPERV)
+            backend = nexus_backend_default_for_os();
+        backend_auto = true;
+    }
+    if (adb_ip[0] && backend == NEXUS_BACKEND_QEMU) {
+        fprintf(stderr, "note: --adb-ip only applies to the Hyper-V backend\n");
+        adb_ip[0] = '\0';   /* ignored by the QEMU backend: do not persist */
+    }
+
     memset(&cfg, 0, sizeof(cfg));
     nx_strlcpy(cfg.name, name, sizeof(cfg.name));
     nx_strlcpy(cfg.android_version, android, sizeof(cfg.android_version));
@@ -932,6 +1077,9 @@ static int cmd_create(int nargs, char **args)
     cfg.height = height;
     cfg.dpi = dpi;
     cfg.profile = profile;
+    cfg.backend = backend;
+    if (adb_ip[0])
+        nx_strlcpy(cfg.adb_ip, adb_ip, sizeof(cfg.adb_ip));
     cfg.headless = headless;
     cfg.enable_adb = adb_on;
     cfg.treo_mode = treo;
@@ -956,6 +1104,10 @@ static int cmd_create(int nargs, char **args)
         printf("  cpu %d, ram %d MB, disk %d GB, res %dx%d, dpi %d, android %s, profile %s\n",
                cfg.cpu_cores, cfg.ram_mb, cfg.storage_gb, cfg.width, cfg.height,
                cfg.dpi, cfg.android_version, profile_name(cfg.profile));
+        printf("  backend: %s%s\n", nexus_backend_name(cfg.backend),
+               backend_auto ? " (auto)" : "");
+        if (cfg.adb_ip[0])
+            printf("  adb ip: %s (manual Hyper-V endpoint)\n", cfg.adb_ip);
         if (cfg.treo_mode) {
             printf("  treo: on (auto-restart, keep-alive every %d s, low priority, "
                    "max restarts %d, daily restart %02d:00)\n",
@@ -1035,11 +1187,11 @@ static int cmd_list(int nargs, char **args)
         return CLI_EXIT_OK;
     }
 
-    printf("%-4s %-24s %-9s %6s %8s %-13s %-8s %s\n",
-           "ID", "NAME", "STATE", "CPU%", "RAM MB", "UPTIME", "RESTARTS", "ADB PORT");
-    printf("%-4s %-24s %-9s %6s %8s %-13s %-8s %s\n",
+    printf("%-4s %-24s %-9s %-7s %6s %8s %-13s %-8s %s\n",
+           "ID", "NAME", "STATE", "BACKEND", "CPU%", "RAM MB", "UPTIME", "RESTARTS", "ADB PORT");
+    printf("%-4s %-24s %-9s %-7s %6s %8s %-13s %-8s %s\n",
            "----", "------------------------", "---------",
-           "------", "--------", "-------------", "--------", "--------");
+           "-------", "------", "--------", "-------------", "--------", "--------");
     for (int i = 0; i < n; i++) {
         const NexusInstanceInfo *inf = &list[i];
         char namebuf[28];
@@ -1051,8 +1203,9 @@ static int cmd_list(int nargs, char **args)
             snprintf(portbuf, sizeof(portbuf), "%d", inf->adb_port);
         else
             snprintf(portbuf, sizeof(portbuf), "-");
-        printf("%-4d %-24s %-9s %6.1f %8llu %-13s %-8d %s\n",
-               inf->id, namebuf, state_name(inf->state), inf->cpu_usage,
+        printf("%-4d %-24s %-9s %-7s %6.1f %8llu %-13s %-8d %s\n",
+               inf->id, namebuf, state_name(inf->state),
+               backend_short(inf->config.backend), inf->cpu_usage,
                (unsigned long long)inf->ram_usage_mb, upbuf,
                inf->restart_count, portbuf);
     }
@@ -1104,6 +1257,15 @@ static int cmd_info(int nargs, char **args)
         printf("  State:          %s", state_name(inf.state));
         if (inf.pid > 0) printf(" (pid %llu)", (unsigned long long)inf.pid);
         printf("\n");
+        printf("  Backend:        %s\n", nexus_backend_name(inf.config.backend));
+        if (inf.config.backend == NEXUS_BACKEND_HYPERV) {
+            if (inf.vm_guid[0])
+                printf("  vm guid:        %s\n", inf.vm_guid);
+            if (inf.guest_ip[0])
+                printf("  guest ip:       %s\n", inf.guest_ip);
+            if (inf.config.adb_ip[0])
+                printf("  adb ip:         %s (manual endpoint)\n", inf.config.adb_ip);
+        }
         printf("  Android:        %s\n", inf.config.android_version);
         printf("  Hardware:       %d CPU, %d MB RAM, %d GB disk\n",
                inf.config.cpu_cores, inf.config.ram_mb, inf.config.storage_gb);
@@ -1506,6 +1668,166 @@ static int cmd_batch(int nargs, char **args)
     }
 
     return usage_err("nexus batch: unknown subcommand (expected start | stop)", VI_UNKNOWN);
+}
+
+/* ------------------------------------------------------------------ */
+/* Commands: backend (v3 - Hyper-V native + QEMU)                      */
+/* ------------------------------------------------------------------ */
+
+static int cmd_backend(int nargs, char **args)
+{
+    if (nargs > 1)
+        return usage_err("usage: nexus backend [auto|qemu|hyperv]", VI_USAGE);
+
+    if (nargs == 0) {
+        int cur = nexus_get_default_backend();
+        int osdef = nexus_backend_default_for_os();
+        /* The engine resolves AUTO to the OS default, so a stored default
+         * that EQUALS the OS default is indistinguishable from auto -
+         * show the friendlier "auto (...)" form for both cases. */
+        if ((cur == NEXUS_BACKEND_QEMU || cur == NEXUS_BACKEND_HYPERV) && cur != osdef)
+            printf("default backend: %s\n", nexus_backend_name(cur));
+        else
+            printf("default backend: auto (new instances on this OS use: %s)\n",
+                   nexus_backend_name(osdef));
+        return CLI_EXIT_OK;
+    }
+
+    {
+        int want;
+        if (!backend_from_str(args[0], &want))
+            return usage_err("nexus backend: expected auto | qemu | hyperv", VI_USAGE);
+
+        if (nexus_set_default_backend(want) != 0)
+            return fail_err("setting the default backend failed (engine error)", VI_ENGINE);
+
+        if (want == NEXUS_BACKEND_AUTO)
+            printf("Default backend set to: auto (new instances on this OS use: %s)\n",
+                   nexus_backend_name(nexus_backend_default_for_os()));
+        else
+            printf("Default backend set to: %s\n", nexus_backend_name(want));
+        printf("Applies to instances created without --backend.\n");
+    }
+    return CLI_EXIT_OK;
+}
+
+static int cmd_hyperv(int nargs, char **args)
+{
+    char buf[CLI_HYPERV_BUF];
+
+    if (nargs < 1)
+        return usage_err("usage: nexus hyperv <status|enable|cleanup>", VI_MISSING);
+
+    if (strcmp(args[0], "status") == 0) {
+        if (nargs > 1)
+            return usage_err("nexus hyperv status takes no arguments", VI_USAGE);
+        buf[0] = '\0';
+        /* the return is a bitmask of findings; a non-zero mask is a valid
+         * report here - only a failed call is an error */
+        if (nexus_hyperv_status(buf, (int)sizeof(buf)) < 0)
+            return fail_err("querying the Hyper-V environment failed (engine error)", VI_ENGINE);
+        nx_trim(buf);
+        if (buf[0])
+            printf("%s\n", buf);
+        else
+            printf("(the engine returned no Hyper-V report)\n");
+        return CLI_EXIT_OK;
+    }
+
+    if (strcmp(args[0], "enable") == 0) {
+        int rc;
+        if (nargs > 1)
+            return usage_err("nexus hyperv enable takes no arguments", VI_USAGE);
+        buf[0] = '\0';
+        rc = nexus_hyperv_enable(buf, (int)sizeof(buf));
+        nx_trim(buf);
+        if (buf[0])
+            printf("%s\n", buf);
+        if (rc != 0)
+            return fail_err("launching the Hyper-V enablement failed (UAC declined?)",
+                            VI_ENGINE);
+        return CLI_EXIT_OK;
+    }
+
+    if (strcmp(args[0], "cleanup") == 0) {
+        int removed;
+        if (nargs > 1)
+            return usage_err("nexus hyperv cleanup takes no arguments", VI_USAGE);
+        removed = nexus_hyperv_cleanup();
+        if (removed < 0)
+            return fail_err("removing orphan Hyper-V VMs failed (engine error)", VI_ENGINE);
+        printf("removed %d orphan VM(s)\n", removed);
+        return CLI_EXIT_OK;
+    }
+
+    return usage_err("nexus hyperv: unknown subcommand (expected status | enable | cleanup)",
+                     VI_UNKNOWN);
+}
+
+static int cmd_console(int nargs, char **args)
+{
+    int id, rc;
+    bool dummy;
+    NexusInstanceInfo inf;
+
+    if (scan_id_only("usage: nexus console <id>", NULL, nargs, args, &id, &dummy, &rc))
+        return rc;
+
+    if (require_info(id, &inf) != 0)
+        return CLI_EXIT_ERROR;
+
+    /* The engine opens vmconnect (Hyper-V) or prints the VNC endpoint
+     * (QEMU) itself; there is nothing to add on success. */
+    if (nexus_console_open(id) != 0)
+        return fail_engine(id, "opening the console failed", VI_ENGINE);
+
+    return CLI_EXIT_OK;
+}
+
+static int cmd_iso_eject(int nargs, char **args)
+{
+    int id, rc;
+    bool dummy;
+    NexusInstanceInfo inf;
+
+    if (scan_id_only("usage: nexus iso-eject <id>", NULL, nargs, args, &id, &dummy, &rc))
+        return rc;
+
+    if (require_info(id, &inf) != 0)
+        return CLI_EXIT_ERROR;
+
+    if (nexus_iso_eject(id) != 0)
+        return fail_engine(id, "ejecting the install ISO failed", VI_IMAGE);
+
+    if (inf.config.backend == NEXUS_BACKEND_HYPERV)
+        printf("Install ISO ejected from instance %d '%s'\n", id, inf.config.name);
+    else
+        printf("Instance %d '%s' uses the %s backend: no install ISO to eject\n",
+               id, inf.config.name, nexus_backend_name(inf.config.backend));
+    return CLI_EXIT_OK;
+}
+
+static int cmd_adb_rescan(int nargs, char **args)
+{
+    int id, rc;
+    bool dummy;
+    NexusInstanceInfo inf;
+
+    if (scan_id_only("usage: nexus adb-rescan <id>", NULL, nargs, args, &id, &dummy, &rc))
+        return rc;
+
+    if (require_info(id, &inf) != 0)
+        return CLI_EXIT_ERROR;
+
+    if (nexus_adb_rescan(id) != 0)
+        return fail_engine(id, "re-scanning the ADB endpoint failed", VI_ADB);
+
+    /* the engine refreshed guest_ip during the re-scan: show it */
+    if (nexus_get_instance_info(id, &inf) == 0 && inf.guest_ip[0])
+        printf("ADB re-connected on instance %d (guest ip: %s)\n", id, inf.guest_ip);
+    else
+        printf("ADB re-scan finished on instance %d\n", id);
+    return CLI_EXIT_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2239,6 +2561,11 @@ int cli_main(int argc, char **argv)
     else if (strcmp(cmd, "macro") == 0)         rc = cmd_macro(n, a);
     else if (strcmp(cmd, "image") == 0)         rc = cmd_image(n, a);
     else if (strcmp(cmd, "install-boot") == 0)  rc = cmd_install_boot(n, a);
+    else if (strcmp(cmd, "backend") == 0)       rc = cmd_backend(n, a);
+    else if (strcmp(cmd, "hyperv") == 0)        rc = cmd_hyperv(n, a);
+    else if (strcmp(cmd, "console") == 0)       rc = cmd_console(n, a);
+    else if (strcmp(cmd, "iso-eject") == 0)     rc = cmd_iso_eject(n, a);
+    else if (strcmp(cmd, "adb-rescan") == 0)    rc = cmd_adb_rescan(n, a);
     else if (strcmp(cmd, "events") == 0)        rc = cmd_events(n, a);
     else if (strcmp(cmd, "keepalive") == 0)     rc = cmd_keepalive(n, a);
     else if (strcmp(cmd, "watch") == 0)         rc = cmd_watch(n, a);

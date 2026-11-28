@@ -21,7 +21,7 @@ cd "$(dirname "$0")/.."
 
 VERSION="$(tr -d ' \t\r\n' < VERSION 2>/dev/null || true)"
 if [ -z "${VERSION}" ]; then
-    VERSION="2.0.0"
+    VERSION="3.0.0"
     echo "WARNING: VERSION file missing or empty, falling back to ${VERSION}" >&2
 fi
 
