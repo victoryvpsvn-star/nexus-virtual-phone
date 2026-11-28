@@ -85,10 +85,77 @@ fi
 
 cat > "${WIN_DIR}/Launch-GUI.bat" <<'EOF'
 @echo off
-rem Nexus Android Emulator - GUI launcher (portable mode).
-rem NEXUS_PORTABLE=1 keeps all data in this folder instead of %LOCALAPPDATA%.
-set NEXUS_PORTABLE=1
-start "" "%~dp0NexusAndroid.exe"
+rem ================================================================
+rem Nexus Android Emulator - GUI launcher v3.3 (hardened)
+rem ================================================================
+rem NEXUS_PORTABLE=1 keeps all data in this folder instead of
+rem %LOCALAPPDATA%. The --gui flag forces GUI mode even if some
+rem other argument sneaks in; the exe also defaults to the GUI when
+rem launched with no arguments at all (double-click works too).
+setlocal
+set "NEXUS_PORTABLE=1"
+set "HERE=%~dp0"
+set "EXE=%HERE%NexusAndroid.exe"
+
+rem --- 0. say hi (so a double-click does not look dead) -----------
+title Nexus Android Emulator - Launcher
+echo Nexus Android Emulator - Launcher
+echo =================================
+echo.
+
+rem --- 1. the exe must exist ---------------------------------------
+if not exist "%EXE%" (
+    echo [LOI] Khong tim thay: %EXE%
+    echo [EN ] Missing file   : %EXE%
+    echo.
+    echo Hay giai nen TOAN BO file zip vao 1 thu muc roi chay lai.
+    echo Extract the WHOLE zip to a folder first, then run this again.
+    echo.
+    pause
+    exit /b 1
+)
+
+rem --- 2. best-effort unblock (files downloaded from the internet --
+rem are tagged "blocked"; SmartScreen can silently kill the exe).
+rem Powershell is optional; errors are ignored on purpose.
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "try { Get-ChildItem -LiteralPath $env:HERE -Recurse -File | Unblock-File -ErrorAction SilentlyContinue } catch {}" >nul 2>&1
+
+rem --- 3. launch the GUI (direct, no `start`: we want the exit code
+rem and any error message in THIS window) --------------------------
+echo Dang mo giao dien... / Opening the GUI...
+echo (Cua so nay giu lai de bao loi neu co - no tu dong dong khi ban dong GUI)
+echo (This window stays for error reporting - it closes when you close the GUI)
+echo.
+"%EXE%" --gui
+set "RC=%ERRORLEVEL%"
+
+rem --- 4. report ---------------------------------------------------
+if not "%RC%"=="0" (
+    echo.
+    echo [LOI] NexusAndroid.exe thoat voi ma %RC% - Giao dien chua mo duoc.
+    echo [EN ] NexusAndroid.exe exited with code %RC% - the GUI did not open.
+    echo.
+    if exist "%HERE%logs\gui-boot.log" (
+        echo Nhat ky khoi dong / boot log:
+        echo ------------------------------------------------------------
+        type "%HERE%logs\gui-boot.log"
+        echo ------------------------------------------------------------
+    )
+    echo.
+    echo Thu cac buoc sau / try these steps:
+    echo  1. Chuot phai NexusAndroid.exe ^> Properties ^> tick "Unblock" ^> OK
+    echo  2. Them Windows Defender exclusion cho thu muc nay
+    echo  3. Chay tu cmd: cd /d "%HERE%" ^& NexusAndroid.exe --gui
+    echo  4. Gui file logs\gui-boot.log cho ho tro
+    echo.
+    pause
+    exit /b %RC%
+)
+
+rem --- 5. all good: the GUI ran and was closed normally ------------
+endlocal
+exit /b 0
 EOF
 
 cp README.md LICENSE VERSION "${WIN_DIR}/" 2>/dev/null || \

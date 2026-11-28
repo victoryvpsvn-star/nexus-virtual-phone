@@ -543,3 +543,101 @@ int nx_time_local_hour(void)
 #endif
     return tmv.tm_hour;
 }
+
+/* ------------------------------------------------------------------ */
+/* Command line splitting (v3.3)                                      */
+/* ------------------------------------------------------------------ */
+
+int nx_cmdline_to_argv(const char *cmdline, char *argv[], int max_args,
+                       char *buf, size_t buf_sz)
+{
+    size_t w = 0;                 /* write cursor into buf            */
+    int    argc = 0;
+    int    in_quote = 0;
+    int    has_token = 0;         /* buf[0..w) holds a partial token  */
+    const char *p;
+
+    if (!argv || max_args <= 0 || !buf || buf_sz == 0) {
+        return -1;
+    }
+    p = (cmdline != NULL) ? cmdline : "";
+
+    while (*p != '\0') {
+        if (*p == ' ' || *p == '\t') {
+            if (in_quote) {
+                /* whitespace inside quotes is literal */
+                if (w + 1 >= buf_sz) return -1;
+                buf[w++] = *p++;
+                has_token = 1;
+            } else if (has_token) {
+                /* end of token */
+                if (w + 1 >= buf_sz) return -1;
+                buf[w++] = '\0';
+                if (argc >= max_args) return -1;
+                argv[argc++] = NULL;   /* patched below */
+                has_token = 0;
+            } else {
+                p++;                   /* skip separator */
+            }
+            continue;
+        }
+
+        if (*p == '\\') {
+            /* count backslashes */
+            size_t n = 0;
+            while (p[n] == '\\') n++;
+            if (p[n] == '"') {
+                size_t emit = n / 2;
+                if (w + emit + 1 >= buf_sz) return -1;
+                for (size_t i = 0; i < emit; i++) buf[w++] = '\\';
+                if (n % 2 == 1) {
+                    /* odd: last backslash quotes the quote */
+                    if (w + 1 >= buf_sz) return -1;
+                    buf[w++] = '"';
+                    p += n + 1;
+                } else {
+                    /* even: the quote toggles quoting mode */
+                    p += n + 1;
+                    in_quote = !in_quote;
+                }
+            } else {
+                if (w + n + 1 >= buf_sz) return -1;
+                for (size_t i = 0; i < n; i++) buf[w++] = '\\';
+                p += n;
+            }
+            has_token = 1;
+            continue;
+        }
+
+        if (*p == '"') {
+            in_quote = !in_quote;
+            p++;
+            has_token = 1;         /* "" produces an empty argument */
+            continue;
+        }
+
+        /* ordinary character */
+        if (w + 1 >= buf_sz) return -1;
+        buf[w++] = *p++;
+        has_token = 1;
+    }
+
+    if (has_token) {
+        if (w + 1 >= buf_sz) return -1;
+        buf[w++] = '\0';
+        if (argc >= max_args) return -1;
+        argv[argc++] = NULL;
+    }
+
+    /* second pass: fix argv pointers by walking the NUL-separated tokens */
+    {
+        char *q = buf;
+        int i;
+        for (i = 0; i < argc; i++) {
+            argv[i] = q;
+            while (*q != '\0') q++;
+            q++;                    /* skip NUL */
+        }
+    }
+    return argc;
+}

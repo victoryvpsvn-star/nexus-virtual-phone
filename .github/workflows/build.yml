@@ -181,9 +181,65 @@ jobs:
           wine64 build-windows/nexus.exe perf "$ID" | grep -i "game boost"
           wine64 build-windows/nexus.exe delete "$ID" -y >/dev/null 2>&1
 
-      - name: GUI exe sanity (PE check, no launch)
+      - name: GUI smoke under Wine + Xvfb (v3.2 no-UI regression guard)
+        run: |
+          set -e
+          sudo apt-get install -y --no-install-recommends xvfb x11-utils imagemagick
+          Xvfb :95 -screen 0 1280x800x24 &
+          XVFB_PID=$!
+          sleep 2
+          # v3.2 bug regression: launched bare, the exe MUST open a window
+          # (v3.2 read a bogus __argc from msvcrt.dll, fell into the CLI
+          # branch, printed usage and exited - no window, ever).
+          DISPLAY=:95 wine64 build-windows/NexusAndroid.exe &
+          APP_PID=$!
+          ok=0
+          for i in $(seq 1 30); do
+            sleep 1
+            if DISPLAY=:95 xwininfo -root -children 2>/dev/null | \
+                 grep -q "Nexus Android Emulator"; then
+              ok=1; break
+            fi
+          done
+          if [ "$ok" != "1" ]; then
+            echo "ERROR: no Nexus window appeared within 30s (bare launch)"
+            kill $APP_PID $XVFB_PID 2>/dev/null || true
+            wineserver -k 2>/dev/null || true
+            exit 1
+          fi
+          echo "GUI window detected (bare launch)"
+          DISPLAY=:95 xwd -root -silent -out /tmp/gui.xwd || true
+          convert /tmp/gui.xwd /tmp/gui-screenshot.png 2>/dev/null || true
+          # close it and verify the --gui force flag as well
+          kill $APP_PID 2>/dev/null || true
+          sleep 2
+          DISPLAY=:95 wine64 build-windows/NexusAndroid.exe --gui &
+          APP_PID=$!
+          ok=0
+          for i in $(seq 1 30); do
+            sleep 1
+            if DISPLAY=:95 xwininfo -root -children 2>/dev/null | \
+                 grep -q "Nexus Android Emulator"; then
+              ok=1; break
+            fi
+          done
+          kill $APP_PID $XVFB_PID 2>/dev/null || true
+          wineserver -k 2>/dev/null || true
+          if [ "$ok" != "1" ]; then
+            echo "ERROR: no Nexus window appeared within 30s (--gui launch)"
+            exit 1
+          fi
+          echo "GUI window detected (--gui launch)"
+
+      - name: GUI exe sanity (PE check)
         run: |
           file build-windows/NexusAndroid.exe | grep -i "PE32+"
+          # the v3.2 bug imported __argc/__argv from msvcrt.dll; assert they
+          # are gone from the import table
+          if objdump -p build-windows/NexusAndroid.exe | grep -q "__argc"; then
+            echo "ERROR: __argc still imported from msvcrt.dll"; exit 1
+          fi
+          echo "no msvcrt __argc/__argv imports - safe"
 
   # ---------------------------------------------------------------- #
   # Release: only on v* tags, packages both platforms                #

@@ -74,4 +74,20 @@ int  nx_time_local_hour(void);
  * Returns would-be length (like snprintf). */
 int nx_snfmt(char *dst, int len, const char *fmt, ...);
 
+/* --- command line (v3.3) --- */
+
+/* Split a raw command line (GetCommandLineA() on Windows, argv-joinable
+ * elsewhere) into argv[] using the exact MSVCRT rules:
+ *   - 2n backslashes + '"'  -> n backslashes, quote toggles in-quote mode
+ *   - 2n+1 backslashes + '"'-> n backslashes + one literal '"'
+ *   - backslashes not before a quote are literal
+ *   - whitespace outside quotes separates arguments
+ * This exists because importing __argc/__argv from msvcrt.dll in a
+ * GUI-subsystem MinGW binary reads UNINITIALIZED DLL data on some
+ * Windows/Wine combinations (v3.2 "GUI never opens" bug): WinMain must
+ * never trust those globals. Tokens are written into buf (in place);
+ * argv[] points into buf. Returns argc, or -1 if argv/buf overflow. */
+int nx_cmdline_to_argv(const char *cmdline, char *argv[], int max_args,
+                       char *buf, size_t buf_sz);
+
 #endif /* NEXUS_UTIL_H */

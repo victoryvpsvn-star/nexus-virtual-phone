@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NexusAndroid VERSION 3.2.0 LANGUAGES C)
+project(NexusAndroid VERSION 3.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -87,6 +87,10 @@ if(WIN32)
     if(MINGW)
         target_link_options(nexus_gui PRIVATE -mwindows -static-libgcc)
     endif()
+    # v3.3: cli.c's own main() must be compiled out of the combined
+    # GUI binary (v3.2 shipped main() AND WinMain() in one image - a
+    # latent entry-point ambiguity). The GUI WinMain is the entry.
+    target_compile_definitions(nexus_gui PRIVATE NEXUS_CONSOLE_GUI)
     set_target_properties(nexus_gui PROPERTIES OUTPUT_NAME "NexusAndroid")
 else()
     add_executable(nexus_gui ${GUI_SOURCES} ${CLI_SOURCES})

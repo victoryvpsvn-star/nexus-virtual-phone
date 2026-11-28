@@ -46,9 +46,9 @@
 /* ------------------------------------------------------------------ */
 
 #define NEXUS_VERSION_MAJOR 3
-#define NEXUS_VERSION_MINOR 2
+#define NEXUS_VERSION_MINOR 3
 #define NEXUS_VERSION_PATCH 0
-#define NEXUS_VERSION_STRING "3.2.0"
+#define NEXUS_VERSION_STRING "3.3.0"
 #define NEXUS_APP_NAME       "Nexus Android Emulator"
 #define NEXUS_APP_SLUG       "nexus"
 

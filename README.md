@@ -1,12 +1,12 @@
 # Nexus Android Emulator
 
-![Version](https://img.shields.io/badge/version-3.2.0-3b82f6) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555) ![Language](https://img.shields.io/badge/language-C11-7c3aed) ![License](https://img.shields.io/badge/license-MIT-green)
+![Version](https://img.shields.io/badge/version-3.3.0-3b82f6) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555) ![Language](https://img.shields.io/badge/language-C11-7c3aed) ![License](https://img.shields.io/badge/license-MIT-green)
 
 An ultra-lightweight C-based manager for real Android virtual machines — **dual-backend: Hyper-V
 native on Windows (no QEMU download) or QEMU on Linux** — built for long-running, unattended
 ("treo") workloads with a watchdog, auto-restart backoff and anti-idle keep-alive.
 
-> **Giới thiệu nhanh (Tiếng Việt):** Nexus Android Emulator 3.2.0 chạy máy ảo Android **thật** trên
+> **Giới thiệu nhanh (Tiếng Việt):** Nexus Android Emulator 3.3.0 chạy máy ảo Android **thật** trên
 > hai backend: **Hyper-V native trên Windows — không cần tải QEMU** — hoặc **QEMU trên Linux** (và
 > Windows nếu bạn muốn). Chương trình quản lý (manager) viết bằng C chỉ vài trăm KB, dùng khoảng
 > 5–10 MB RAM khi rảnh. Nexus hỗ trợ **treo máy** (chạy game/app lâu dài không cần canh): watchdog
@@ -48,7 +48,7 @@ machine type, virtio devices and a qcow2 disk), installed from a real
 interfaces or the QEMU Machine Protocol (QMP), plus the Android Debug Bridge
 ([ADB](https://developer.android.com/tools/adb)).
 
-This is version 3.2.0 — the dual-backend release, the v3.1 "Mượt" (smoothness) pass
+This is version 3.3.0 — the "GUI opens everywhere" hotfix release on top of the v3.2 "Boost"
 (input turbo, fast screenshots, VM tuning) and the v3.2 "Boost" pass: **Game Boost**,
 **VM snapshots**, **live perf reporting** and a CI pipeline that boots a **real VM**
 (Alpine on QEMU) to integration-test every push. Version 2.0.0 was a ground-up rewrite and
@@ -195,8 +195,11 @@ This table documents the 2.0.0 rewrite (still true in 3.1.0):
 5. **Download an Android-x86 ISO** — recommended: `android-x86_64-9.0-r2.iso` from
    <https://www.android-x86.org/> (Android-x86 9.0+ or BlissOS; Hyper-V-aware kernels).
 6. Download the latest `nexus-android-emulator-*-win64.zip` from
-   [Releases](../../releases), extract it anywhere, and run `nexus.exe` from the Administrator
-   terminal. The portable zip sets `NEXUS_PORTABLE=1`, so data is kept next to the exe. Then:
+   [Releases](../../releases), extract the WHOLE zip to any folder, and double-click
+   **`Launch-GUI.bat`** for the graphical manager (v3.3+: the window always opens — see
+   [FAQ](#faq) if Windows still blocks it), or run `nexus.exe` from the Administrator
+   terminal. The portable zip sets `NEXUS_PORTABLE=1`, so data is kept next to the exe.
+   Then:
 
    ```bat
    nexus doctor
@@ -242,7 +245,7 @@ Full step-by-step instructions (Hyper-V enablement on Windows, WHPX/KVM for the 
 | Command | Description |
 |---|---|
 | `nexus help` | Show command help. |
-| `nexus version` | Print version (3.2.0) and build info. |
+| `nexus version` | Print version (3.3.0) and build info. |
 | `nexus doctor` | Environment diagnostics: ADB, acceleration (KVM/WHPX), QEMU tools for the qemu backend and the full Hyper-V report on Windows (module, hypervisor, admin, vmconnect, switch, edition). |
 | `nexus backend [qemu\|hyperv]` | Show the default backend for new instances, or set it (`nexus backend hyperv`). Existing instances keep their own persisted backend. |
 | `nexus hyperv status` | Deep Hyper-V environment report: module, hypervisor running, elevated token, vmconnect.exe path, virtual switch, Windows edition. |
@@ -512,6 +515,17 @@ zipped Linux and Windows artifacts plus SHA-256 checksums. Release binaries are 
 always built and integration-tested by CI from source — nothing is hand-compiled.
 
 ## FAQ
+
+**The GUI does not open (v3.2 bug) — what happened, and what do I do?**
+v3.2 shipped a real bug: the exe decided GUI-vs-CLI mode by reading `__argc` imported from
+`msvcrt.dll`, which is uninitialized data in a GUI-subsystem MinGW binary — on affected
+machines it always took the CLI branch, printed usage text and exited, so no window ever
+appeared. **v3.3 fixed it** (the command line is parsed locally; `Launch-GUI.bat` also passes
+`--gui` explicitly). If you are on v3.3 and the window still does not appear: right-click
+`NexusAndroid.exe` → Properties → tick **Unblock** (Windows tags downloaded files); add a
+Defender exclusion for the folder; or run from cmd to see the error. The launcher prints
+`logs\gui-boot.log` automatically when the exit code is non-zero — that file says exactly
+where the boot stopped.
 
 **Do I still need QEMU on Windows?**
 No. New instances default to the Hyper-V backend, which uses the hypervisor built into Windows —

@@ -987,6 +987,8 @@ static void test_boost_engine_api(void)
     nexus_shutdown();
 }
 
+static void test_cmdline_parser(void);
+
 int main(void)
 {
     printf("Nexus Android Emulator v%s - self tests\n\n",
@@ -1012,7 +1014,74 @@ int main(void)
     test_boost_helpers();
     test_snap_helpers();
     test_boost_engine_api();
+    test_cmdline_parser();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* v3.3: nx_cmdline_to_argv (the "GUI never opens" fix)               */
+/* ------------------------------------------------------------------ */
+
+static void check_argv(const char *line, int want_argc, const char **want,
+                       const char *label)
+{
+    char *argv[16];
+    char buf[512];
+    int argc = nx_cmdline_to_argv(line, argv, 16, buf, sizeof(buf));
+    int ok = (argc == want_argc);
+    int i;
+
+    for (i = 0; ok && i < want_argc; i++) {
+        if (strcmp(argv[i], want[i]) != 0) ok = 0;
+    }
+    CHECK(ok, label);
+}
+
+static void test_cmdline_parser(void)
+{
+    printf("* cmdline parser (v3.3 GUI fix)\n");
+    {
+        const char *w1[] = { "prog" };
+        const char *w2[] = { "prog", "list" };
+        const char *w3[] = { "prog", "start", "3", "--json" };
+        const char *w4[] = { "prog", "create", "My Farm 01" };
+        const char *w5[] = { "prog", "a\"b" };
+        const char *w6[] = { "prog", "" };
+        const char *w7[] = { "C:\\path with space\\nexus.exe" };
+        const char *w8[] = { "prog", "--gui" };
+
+        check_argv("prog", 1, w1, "single token");
+        check_argv("prog list", 2, w2, "one arg");
+        check_argv("  prog   start 3   --json  ", 4, w3, "extra whitespace");
+        check_argv("prog create \"My Farm 01\"", 3, w4, "quoted spaces");
+        check_argv("\"C:\\path with space\\nexus.exe\"", 1, w7,
+                   "quoted exe path (Launch-GUI style)");
+        check_argv("prog a\\\"b", 2, w5, "escaped quote");
+        check_argv("prog \"\"", 2, w6, "empty quoted arg");
+        check_argv("prog --gui", 2, w8, "gui flag parsed");
+    }
+    {
+        /* MSVCRT backslash rules around quotes */
+        char *argv[16];
+        char buf[512];
+        int argc = nx_cmdline_to_argv("prog a\\\\\"b c\\\\\" d", argv, 16,
+                                      buf, sizeof(buf));
+        CHECK(argc == 3 && strcmp(argv[1], "a\\b c\\") == 0 &&
+              strcmp(argv[2], "d") == 0,
+              "2n+1 backslashes before quote");
+    }
+    {
+        /* overflow safety */
+        char *argv[2];
+        char buf[8];
+        CHECK(nx_cmdline_to_argv("a b c d", argv, 2, buf, sizeof(buf)) == -1,
+              "argv overflow rejected");
+        CHECK(nx_cmdline_to_argv(NULL, argv, 2, buf, sizeof(buf)) == 0,
+              "NULL cmdline -> argc 0");
+        CHECK(nx_cmdline_to_argv("prog", NULL, 2, buf, sizeof(buf)) == -1 &&
+              nx_cmdline_to_argv("prog", argv, 2, NULL, 8) == -1,
+              "NULL out params rejected");
+    }
 }

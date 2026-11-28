@@ -3,6 +3,42 @@
 All notable changes to this project are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.3.0] — 2026-11-29 — "Mở được UI"
+
+**The "GUI finally opens everywhere" release: the v3.2 launch bug is found, reproduced, fixed and regression-tested.**
+
+### Fixed
+
+- **CRITICAL - the GUI never opened from Launch-GUI.bat (v3.2 on real Windows, reproduced
+  under Wine)**: `WinMain` gated GUI mode on `__argc > 1`, reading `__argc`/`__argv` as
+  DATA IMPORTS from `msvcrt.dll`. In a GUI-subsystem MinGW binary those DLL-side globals
+  are not reliably initialized: the v3.2 exe deterministically read a bogus `__argc >= 2`
+  with an empty `argv[1]`, fell into the CLI branch, printed usage text into a console the
+  user never saw (or a console that flashed and vanished) and exited - **no window, ever**.
+  The fix removes the msvcrt `__argc`/`__argv` dependency entirely: the command line is now
+  parsed locally from `GetCommandLineA()` by the new `nx_cmdline_to_argv()` with the exact
+  MSVCRT splitting rules (quotes, `2n`/`2n+1` backslashes before quotes, tabs). Verified by
+  running the rebuilt exe under Wine/Xvfb: the window appears in ~1 s (screenshot in the
+  release notes), and 12 new unit tests cover the parser.
+- **Latent entry-point ambiguity**: the Windows `NexusAndroid.exe` linked BOTH `main()`
+  (from cli.c) and `WinMain()` - the `NEXUS_CONSOLE_GUI` define was only set on the Linux
+  branch of the CMake GUI target. The define now applies to the Windows GUI target too, so
+  cli.c's `main()` is compiled out of the combined image.
+
+### Added
+
+- **`--gui` / `/gui` force flag**: `NexusAndroid.exe --gui` always opens the GUI even when
+  other arguments are present. `Launch-GUI.bat` passes it explicitly - belt and braces.
+- **Hardened `Launch-GUI.bat` (v3.3)**: friendly Vietnamese/English status output; verifies
+  `NexusAndroid.exe` exists (guide users who run it from inside the zip); best-effort
+  `Unblock-File` sweep (downloads carry a Mark-of-the-Web "blocked" tag that SmartScreen
+  can act on); launches the exe directly so the exit code is captured; on non-zero exit it
+  prints the code, dumps `logs\gui-boot.log` and lists 4 concrete recovery steps
+  (Properties > Unblock, Defender exclusion, run from cmd, send the boot log).
+- **`nx_cmdline_to_argv()`** in the core (util.c/h) - platform-independent, overflow-safe,
+  unit-tested (12 cases: quoting, escaped quotes, empty arguments, whitespace runs,
+  overflow rejection, NULL handling).
+
 ## [3.2.0] — 2026-11-28 — "Boost"
 
 **The game-ready release: Game Boost, VM snapshots, live perf, and CI that boots a real VM.**
