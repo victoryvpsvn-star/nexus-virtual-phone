@@ -170,12 +170,16 @@ jobs:
           set -e
           wine64 build-windows/nexus.exe version
           wine64 build-windows/nexus.exe list
-          wine64 build-windows/nexus.exe create WineSmoke >/dev/null 2>&1
-          wine64 build-windows/nexus.exe info 1 | grep -i "WineSmoke"
-          wine64 build-windows/nexus.exe boost 1 on
-          wine64 build-windows/nexus.exe boost 1 | grep -i "ON"
-          wine64 build-windows/nexus.exe perf 1 | grep -i "game boost"
-          wine64 build-windows/nexus.exe delete 1 -y >/dev/null 2>&1
+          # NOTE: nexus_tests ran first and bumped next_id; parse the real
+          # id from the create output instead of assuming a fresh store.
+          OUT="$(wine64 build-windows/nexus.exe create WineSmoke 2>/dev/null)"
+          ID="$(echo "$OUT" | grep -oE '(instance|ID) [0-9]+' | head -1 | grep -oE '[0-9]+')"
+          echo "created WineSmoke as instance $ID"
+          wine64 build-windows/nexus.exe info "$ID" | grep -i "WineSmoke"
+          wine64 build-windows/nexus.exe boost "$ID" on
+          wine64 build-windows/nexus.exe boost "$ID" | grep -i "ON"
+          wine64 build-windows/nexus.exe perf "$ID" | grep -i "game boost"
+          wine64 build-windows/nexus.exe delete "$ID" -y >/dev/null 2>&1
 
       - name: GUI exe sanity (PE check, no launch)
         run: |
