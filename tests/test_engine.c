@@ -11,6 +11,7 @@
 #include "instance_store.h"
 #include "hyperv_backend.h"
 #include "adb_integration.h"
+#include "game_boost.h"
 #include "input_turbo.h"
 
 #include <stdio.h>
@@ -753,6 +754,239 @@ static void test_turbo_engine_api(void)
     nexus_shutdown();
 }
 
+/* ================================================================== */
+/* v3.2 Game Boost / snapshots                                         */
+/* ================================================================== */
+
+static void test_boost_helpers(void)
+{
+    printf("* boost helpers (v3.2)\n");
+
+    const char *on  = nx_boost_guest_script(1);
+    const char *off = nx_boost_guest_script(0);
+
+    CHECK(on && off && on != off, "boost: on/off scripts differ");
+    CHECK(strstr(on, "window_animation_scale 0") != NULL,
+          "boost on: window animations off");
+    CHECK(strstr(on, "transition_animation_scale 0") != NULL,
+          "boost on: transition animations off");
+    CHECK(strstr(on, "animator_duration_scale 0") != NULL,
+          "boost on: animator duration off");
+    CHECK(strstr(on, "dumpsys deviceidle disable") != NULL,
+          "boost on: doze disabled");
+    CHECK(strstr(on, "stay_on_while_plugged_in 7") != NULL,
+          "boost on: screen stays awake");
+    CHECK(strstr(off, "window_animation_scale 1") != NULL,
+          "boost off: animations restored");
+    CHECK(strstr(off, "dumpsys deviceidle enable") != NULL,
+          "boost off: doze restored");
+    CHECK(strstr(on, "exit") == NULL && strstr(off, "exit") == NULL,
+          "boost: scripts never exit the fast-shell channel");
+
+    /* loadavg parser */
+    double l1 = -1;
+    CHECK(nx_boost_parse_loadavg("0.52 0.58 0.59 2/543 12345", &l1) == 0
+          && l1 > 0.519 && l1 < 0.521, "loadavg: real line parsed");
+    CHECK(nx_boost_parse_loadavg("  1.05 2.10 3.15 1/2 3", &l1) == 0
+          && l1 > 1.049 && l1 < 1.051, "loadavg: leading spaces ok");
+    CHECK(nx_boost_parse_loadavg("garbage", &l1) == -1,
+          "loadavg: garbage rejected");
+    CHECK(nx_boost_parse_loadavg("-1.0 0.0 0.0 1/1 1", &l1) == -1,
+          "loadavg: negative rejected");
+    CHECK(nx_boost_parse_loadavg(NULL, &l1) == -1,
+          "loadavg: NULL safe");
+
+    /* meminfo parser */
+    uint64_t kb = 0;
+    CHECK(nx_boost_parse_mem_kb("MemAvailable:  123456 kB", "MemAvailable",
+                                &kb) == 0 && kb == 123456,
+          "meminfo: MemAvailable kB");
+    CHECK(nx_boost_parse_mem_kb("MemAvailable: 7", "MemAvailable", &kb) == 0
+          && kb == 7, "meminfo: no suffix tolerated");
+    CHECK(nx_boost_parse_mem_kb("MemFree:       1024 kB",
+                                "MemAvailable", &kb) == -1,
+          "meminfo: wrong key rejected");
+    CHECK(nx_boost_parse_mem_kb("MemAvailable: not-a-number",
+                                "MemAvailable", &kb) == -1,
+          "meminfo: bad value rejected");
+}
+
+static void test_snap_helpers(void)
+{
+    printf("* snapshot helpers (v3.2)\n");
+
+    /* tag validation */
+    CHECK(nx_snap_name_valid("before-boss") == 0, "snap tag: normal ok");
+    CHECK(nx_snap_name_valid("lv.1_start") == 0, "snap tag: dot ok");
+    CHECK(nx_snap_name_valid("a") == 0, "snap tag: 1 char ok");
+    CHECK(nx_snap_name_valid("") != 0, "snap tag: empty rejected");
+    CHECK(nx_snap_name_valid("-flag") != 0, "snap tag: leading '-' rejected");
+    CHECK(nx_snap_name_valid("has space") != 0, "snap tag: space rejected");
+    CHECK(nx_snap_name_valid("quo'te") != 0, "snap tag: quote rejected");
+    CHECK(nx_snap_name_valid("back\\slash") != 0,
+          "snap tag: backslash rejected");
+    CHECK(nx_snap_name_valid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") != 0,
+          "snap tag: 33 chars rejected");  /* 33 a's > 32 */
+
+    /* JSON unescape */
+    char u[64];
+    int n = nx_snap_json_unescape("a\\nb\\tc\\rd", u, (int)sizeof(u));
+    CHECK(n == 7 && strcmp(u, "a\nb\tc\rd") == 0,
+          "unescape: \\\\n \\\\t \\\\r");
+    n = nx_snap_json_unescape("q\\\"w\\\\e", u, (int)sizeof(u));
+    CHECK(n == 5 && strcmp(u, "q\"w\\e") == 0,
+          "unescape: quote and backslash");
+    n = nx_snap_json_unescape("0123456789", u, 4);
+    CHECK(n == 3 && u[3] == '\0', "unescape: truncation stays bounded");
+
+    /* QMP return extraction */
+    char val[128];
+    CHECK(nx_snap_extract_return(
+              "{\"return\": \"hello\\nworld\"}", val,
+              (int)sizeof(val)) == 0 && strcmp(val, "hello\\nworld") == 0,
+          "extract: escaped value preserved");
+    CHECK(nx_snap_extract_return("{\"return\": \"\"}", val,
+                                 (int)sizeof(val)) == 0 && val[0] == '\0',
+          "extract: empty value ok");
+    CHECK(nx_snap_extract_return(
+              "{\"error\": {\"class\": \"GenericError\"}}", val,
+              (int)sizeof(val)) == -1,
+          "extract: error line rejected");
+    CHECK(nx_snap_extract_return(NULL, val, (int)sizeof(val)) == -1,
+          "extract: NULL safe");
+
+    /* HMP "info snapshots" parsing (real QEMU table shape) */
+    static const char *k_hmp =
+        "List of snapshots present on all disks:\n"
+        "    ID        TAG                 VM SIZE                DATE       VM CLOCK\n"
+        "     1        before-boss             47M 2026-11-28 12:00:00   00:04:12.327\n"
+        "     2        after.raid              0B 2026-11-28 12:30:00   00:07:55.101\n";
+    char names[8][40];
+    int cnt = nx_snap_parse_list(k_hmp, names, 8);
+    CHECK(cnt == 2, "parse list: 2 snapshots found");
+    CHECK(cnt >= 1 && strcmp(names[0], "before-boss") == 0,
+          "parse list: row 1 tag");
+    CHECK(cnt >= 2 && strcmp(names[1], "after.raid") == 0,
+          "parse list: row 2 tag");
+
+    cnt = nx_snap_parse_list("There is no snapshot available.", names, 8);
+    CHECK(cnt == 0, "parse list: no snapshots -> 0");
+
+    /* duplicate tags across devices collapse to one */
+    cnt = nx_snap_parse_list(
+        "     1        keep_me                47M 2026-01-01 00:00:00   00:00:01.000\n"
+        "     1        keep_me                47M 2026-01-01 00:00:00   00:00:01.000\n",
+        names, 8);
+    CHECK(cnt == 1, "parse list: duplicates deduped");
+
+    /* JSON-escaped variant (what QMP actually returns) */
+    cnt = nx_snap_parse_list(
+        "List of snapshots present on all disks:\\n"
+        "    ID        TAG                 VM SIZE\\n"
+        "     1        escaped-tag            47M\\n",
+        names, 8);
+    CHECK(cnt == 1 && strcmp(names[0], "escaped-tag") == 0,
+          "parse list: escaped input unescaped internally");
+
+    /* max_names cap */
+    cnt = nx_snap_parse_list(
+        "     1        s1        0B\\n"
+        "     2        s2        0B\\n"
+        "     3        s3        0B\\n",
+        names, 2);
+    CHECK(cnt == 2, "parse list: capped at max_names");
+
+    /* QEMU 10 format: the ID column is "--" instead of a number */
+    cnt = nx_snap_parse_list(
+        "List of snapshots present on all disks:\n"
+        "ID      TAG               VM_SIZE                DATE        VM_CLOCK     ICOUNT\n"
+        "--      qemu10-tag        142 MiB 2026-11-28 09:40:04  0000:01:01.227         --\n",
+        names, 8);
+    CHECK(cnt == 1 && strcmp(names[0], "qemu10-tag") == 0,
+          "parse list: QEMU 10 '--' id format");
+
+    CHECK(nx_snap_parse_list(NULL, names, 8) == -1,
+          "parse list: NULL safe");
+}
+
+static void test_boost_engine_api(void)
+{
+    printf("* boost/snapshot: engine API (v3.2)\n");
+
+    CHECK(nexus_init() == 0, "boost api: engine init");
+
+    NexusInstanceConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    nx_strlcpy(cfg.name, "BoostApi", sizeof(cfg.name));
+    cfg.cpu_cores = 1;
+    cfg.ram_mb = 512;
+    cfg.storage_gb = 4;
+    cfg.width = 720;
+    cfg.height = 1280;
+    cfg.dpi = 160;
+    cfg.enable_adb = true;
+    int id = nexus_create_instance(&cfg);
+    CHECK(id >= 1, "boost api: instance created");
+
+    /* boost flag lifecycle */
+    CHECK(nexus_get_boost(id) == 0, "boost api: default OFF");
+    CHECK(nexus_set_boost(id, 1) == 0, "boost api: on ok");
+    CHECK(nexus_get_boost(id) == 1, "boost api: on persisted");
+    CHECK(nexus_set_boost(id, 0) == 0, "boost api: off ok");
+    CHECK(nexus_get_boost(id) == 0, "boost api: off persisted");
+    CHECK(nexus_set_boost(id, 2) == -1, "boost api: bad value -> -1");
+    CHECK(nexus_set_boost(9999, 1) == -1, "boost api: unknown id -> -1");
+    CHECK(nexus_get_boost(9999) == -1, "boost api: get unknown -> -1");
+
+    /* the flag must be in the persisted store file */
+    {
+        char path[NEXUS_MAX_PATH];
+        char line[600];
+        FILE *f;
+        int found = 0;
+        nx_path_join(path, (int)sizeof(path), nexus_get_data_dir(),
+                     "instances.json");
+        nexus_set_boost(id, 1);
+        f = fopen(path, "r");
+        if (f) {
+            while (fgets(line, (int)sizeof(line), f)) {
+                if (strstr(line, "\"game_boost\":true")) {
+                    found = 1;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        CHECK(found == 1, "boost api: flag written to instances.json");
+    }
+
+    /* snapshots on a STOPPED instance: save must fail cleanly, list is
+     * engine-side ok to attempt but returns 0/-1, invalid tags -1 */
+    CHECK(nx_snap_name_valid("ok") == 0, "boost api: tag validator alive");
+    CHECK(nexus_snapshot_save(id, "stopped-shot") == -1,
+          "snapshot: save on stopped instance -> -1");
+    CHECK(nexus_snapshot_save(id, "bad tag!") == -1,
+          "snapshot: invalid tag -> -1 (save)");
+    CHECK(nexus_snapshot_load(id, "no such") == -1,
+          "snapshot: load on stopped instance -> -1");
+    CHECK(nexus_snapshot_delete(id, "x") == -1,
+          "snapshot: delete on stopped qemu -> -1");
+    CHECK(nexus_snapshot_save(9999, "x") == -1,
+          "snapshot: unknown id -> -1");
+
+    /* perf report works even on a stopped instance (bounded output) */
+    char rep[1024];
+    CHECK(nexus_perf_report(id, rep, (int)sizeof(rep)) == 0,
+          "perf: report generated");
+    CHECK(strstr(rep, "game boost") != NULL, "perf: boost state in report");
+    CHECK(nexus_perf_report(9999, rep, (int)sizeof(rep)) == -1,
+          "perf: unknown id -> -1");
+    CHECK(nexus_perf_report(id, NULL, 0) == -1, "perf: NULL out -> -1");
+
+    CHECK(nexus_delete_instance(id) == 0, "boost api: cleanup");
+    nexus_shutdown();
+}
+
 int main(void)
 {
     printf("Nexus Android Emulator v%s - self tests\n\n",
@@ -775,6 +1009,9 @@ int main(void)
     test_fsh_sanity();
     test_store_turbo_fields();
     test_turbo_engine_api();
+    test_boost_helpers();
+    test_snap_helpers();
+    test_boost_engine_api();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -150,6 +150,7 @@ static const KeyDef k_keys[] = {
     { "screen_w",                F_INT,  offsetof(NxStoredInstance, screen_w),                      0 },
     { "screen_h",                F_INT,  offsetof(NxStoredInstance, screen_h),                      0 },
     { "input_turbo",             F_BOOL, offsetof(NxStoredInstance, config.input_turbo),            0 },
+    { "game_boost",               F_BOOL, offsetof(NxStoredInstance, config.game_boost),              0 },
 };
 
 static const char *jp_skip_ws(const char *p, const char *end)
@@ -665,6 +666,7 @@ static int emit_instance(SB *sb, const NxStoredInstance *it)
     EMIT_INT (sb, "screen_w",                 it->screen_w);
     EMIT_INT (sb, "screen_h",                 it->screen_h);
     EMIT_BOOL(sb, "input_turbo",              it->config.input_turbo);
+    EMIT_BOOL(sb, "game_boost",                it->config.game_boost);
     return sb_puts(sb, "}");
 }
 

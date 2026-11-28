@@ -92,12 +92,14 @@
 #define IDB_STOP_ALL   1010
 #define IDB_DOCTOR     1011
 
-/* v3 backend action buttons: second toolbar row, 1012..1016 */
+/* v3 backend action buttons: second toolbar row, 1012..1018 */
 #define IDB_CONSOLE       1012    /* console: vmconnect / VNC info       */
 #define IDB_ADB_RESCAN    1013    /* Hyper-V guest ADB re-discovery      */
 #define IDB_EJECT_ISO     1014    /* eject the Hyper-V install ISO       */
 #define IDB_HYPERV_STATUS 1015    /* read-only environment report        */
 #define IDB_HYPERV_ENABLE 1016    /* elevated feature enablement (UAC)   */
+#define IDB_BOOST         1017    /* v3.2 Game Boost toggle              */
+#define IDB_PERF          1018    /* v3.2 live perf snapshot             */
 
 #define IDC_LIST       1100        /* instance ListView                   */
 #define IDT_REFRESH    2001        /* adaptive refresh timer (v3.1)       */
@@ -197,9 +199,10 @@ static HANDLE  g_async_thread = NULL;      /* v3.1.1: report worker (joined
 /* Both run multiple PowerShell probes (seconds each). Running them on the
  * GUI thread froze the whole window for 5-15 s - now a worker fills this
  * struct and posts NEXUS_WM_ASYNCDONE; the GUI thread shows the box. */
-enum { GUI_ASYNC_DOCTOR = 0, GUI_ASYNC_HVSTATUS = 1 };
+enum { GUI_ASYNC_DOCTOR = 0, GUI_ASYNC_HVSTATUS = 1, GUI_ASYNC_PERF = 2 };
 typedef struct {
     int  kind;
+    int  id;                              /* instance id (PERF)        */
     int  rc;
     char buf[8192];
 } GuiAsync;
@@ -276,6 +279,8 @@ static const ToolbarItem k_toolbar[] = {
 
 /* v3 backend actions: second toolbar row, same factory and spacing. */
 static const ToolbarItem k_toolbar2[] = {
+    { "Boost",          IDB_BOOST,         72 },
+    { "Perf",           IDB_PERF,          64 },
     { "Console",        IDB_CONSOLE,       80 },
     { "ADB Rescan",     IDB_ADB_RESCAN,   102 },
     { "Eject ISO",      IDB_EJECT_ISO,     92 },
@@ -545,6 +550,9 @@ static DWORD WINAPI gui_async_thread(LPVOID param)
     (void)param;
     if (g_async.kind == GUI_ASYNC_DOCTOR) {
         g_async.rc = nexus_doctor(g_async.buf, (int)sizeof(g_async.buf));
+    } else if (g_async.kind == GUI_ASYNC_PERF) {
+        g_async.rc = nexus_perf_report(g_async.id, g_async.buf,
+                                       (int)sizeof(g_async.buf));
     } else {
         g_async.rc = nexus_hyperv_status(g_async.buf,
                                          (int)sizeof(g_async.buf));
@@ -1402,6 +1410,72 @@ static void on_btn_treo(HWND hwnd)
     refresh_list();
 }
 
+/* v3.2 Game Boost toggle for the selected instance. Synchronous on
+ * purpose: worst case (running instance, ADB up, slow guest) is one
+ * 15 s fast-shell timeout; the status bar shows the busy hint. */
+static void on_btn_boost(HWND hwnd)
+{
+    int id = need_selection(hwnd);
+    NexusInstanceInfo info;
+    int cur, rc;
+
+    if (id <= 0) {
+        return;
+    }
+    if (nexus_get_instance_info(id, &info) != 0) {
+        show_engine_error(hwnd, "query", id);
+        return;
+    }
+    if (g_hwnd_status) {
+        SetWindowTextA(g_hwnd_status, "Applying Game Boost...");
+        UpdateWindow(g_hwnd_status);
+    }
+    cur = nexus_get_boost(id);
+    if (cur != 0 && cur != 1)
+        cur = info.config.game_boost ? 1 : 0;
+    rc = nexus_set_boost(id, cur ? 0 : 1);
+    refresh_list();
+    if (rc != 0) {
+        show_engine_error(hwnd, "boost", id);
+        return;
+    }
+    if (cur) {
+        MessageBoxA(hwnd,
+                    "Game Boost OFF.\n\n"
+                    "VM process priority restored and guest settings\n"
+                    "(animations, Doze, screen sleep) back to stock.",
+                    "Nexus Game Boost", MB_ICONINFORMATION);
+    } else {
+        MessageBoxA(hwnd,
+                    "Game Boost ON.\n\n"
+                    "host : VM process priority raised (HIGH on Windows,\n"
+                    "       nice -5 on Linux, best effort).\n"
+                    "guest: animations off, Doze off, sustained perf mode,\n"
+                    "       screen stays awake (needs Android + ADB).\n\n"
+                    "Re-applied automatically on every start.",
+                    "Nexus Game Boost", MB_ICONINFORMATION);
+    }
+}
+
+/* v3.2 live perf snapshot - async like Doctor (ADB probe can block). */
+static void on_btn_perf(HWND hwnd)
+{
+    int id = need_selection(hwnd);
+
+    if (id <= 0) {
+        return;
+    }
+    g_async.id = id;          /* MUST be set before the worker starts  */
+    if (!gui_async_start(GUI_ASYNC_PERF)) {
+        if (g_hwnd_status)
+            SetWindowTextA(g_hwnd_status,
+                           "Another report is still running...");
+        return;
+    }
+    if (g_hwnd_status)
+        SetWindowTextA(g_hwnd_status, "Sampling perf (about a second)...");
+}
+
 static void on_btn_start_all(HWND hwnd)
 {
     (void)hwnd;
@@ -1658,6 +1732,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg,
         case IDB_EJECT_ISO:     on_btn_eject_iso(hwnd);     break;
         case IDB_HYPERV_STATUS: on_btn_hyperv_status(hwnd); break;
         case IDB_HYPERV_ENABLE: on_btn_hyperv_enable(hwnd); break;
+        case IDB_BOOST:         on_btn_boost(hwnd);         break;
+        case IDB_PERF:          on_btn_perf(hwnd);          break;
         default: break;
         }
         return 0;
@@ -1773,6 +1849,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg,
                          nexus_get_default_backend() != NEXUS_BACKEND_HYPERV;
             MessageBoxA(hwnd, rep, "Nexus Doctor",
                         fatal ? MB_ICONWARNING : MB_ICONINFORMATION);
+        } else if (g_async.kind == GUI_ASYNC_PERF) {
+            MessageBoxA(hwnd, rep, "Nexus Perf",
+                        g_async.rc == 0 ? MB_ICONINFORMATION : MB_ICONWARNING);
         } else {
             MessageBoxA(hwnd, rep, "Hyper-V Status",
                         MB_OK | MB_ICONINFORMATION);

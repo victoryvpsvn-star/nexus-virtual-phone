@@ -16,10 +16,10 @@
  *            cache=<writethrough | writeback>         (writeback: PERFORMANCE)
  *            [,aio=io_uring]                 (Linux + KVM + QEMU >= 5.0 only)
  *     [-cdrom <iso> -boot once=d]                    (first install boot only)
- *     -device virtio-gpu
- *     -device virtio-tablet
- *     -device virtio-keyboard
- *     -device virtio-balloon
+ *     -device virtio-gpu-pci
+ *     -device virtio-tablet-pci
+ *     -device virtio-keyboard-pci
+ *     -device virtio-balloon-pci
  *     -device virtio-rng-pci                 (Linux only - entropy, no jank)
  *     -netdev user,id=net0[,hostfwd=tcp:127.0.0.1:<adb_port>-:5555]
  *     -device virtio-net-pci,netdev=net0,mac=52:54:00:<id_hi>:<id_lo>:01
@@ -53,11 +53,11 @@
  *                      instead of QEMU's default thread pool (version
  *                      probed once per process, silently omitted when the
  *                      probe fails - no qemu binary / old version).
- *   - virtio-gpu (2D only, no virgl: virgl is broken in Windows QEMU builds).
+ *   - virtio-gpu-pci (2D only, no virgl: virgl is broken in Windows QEMU builds).
  *   - virtio-blk (if=virtio) for the disk: fast, stable, cross-platform.
  *   - virtio-net with a DETERMINISTIC MAC derived from the instance id, so
  *     Android keeps its identity / DHCP lease across restarts.
- *   - virtio-tablet/keyboard/balloon for input + memory management.
+ *   - virtio-tablet-pci/keyboard-pci/balloon-pci for input + memory management.
  *
  * Security invariants (never regress these):
  *   - NO system()/popen: every child is spawned from an argv array.
@@ -774,10 +774,14 @@ char **nx_launch_build_argv(const NxLaunchPaths *p,
         PUSH("-boot");  PUSH("once=d");     /* CD once, then disk boots    */
     }
 
-    PUSH("-device");    PUSH("virtio-gpu");             /* 2D, no virgl    */
-    PUSH("-device");    PUSH("virtio-tablet");
-    PUSH("-device");    PUSH("virtio-keyboard");
-    PUSH("-device");    PUSH("virtio-balloon");
+    /* v3.2.1 (CI VM test catch): QEMU 10 removed the short "virtio-gpu"
+     * style aliases - only the canonical *-pci model names work across
+     * QEMU 6..10. The mock-QEMU unit tests cannot catch this (it does
+     * not validate device names); the real-VM CI job does. */
+    PUSH("-device");    PUSH("virtio-gpu-pci");         /* 2D, no virgl    */
+    PUSH("-device");    PUSH("virtio-tablet-pci");
+    PUSH("-device");    PUSH("virtio-keyboard-pci");
+    PUSH("-device");    PUSH("virtio-balloon-pci");
 #ifndef _WIN32
     /* v3.1: entropy for the guest (Linux only).  Android boot blocks
      * badly on getrandom() when entropy sources are few; virtio-rng feeds

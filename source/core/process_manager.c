@@ -713,6 +713,46 @@ int nx_proc_set_priority_low(const NxProcess *p, bool low)
 }
 
 /* ================================================================== */
+/* nx_proc_set_priority_high (v3.2 Game Boost)                         */
+/* ================================================================== */
+
+int nx_proc_set_priority_high(const NxProcess *p, bool high)
+{
+    if (!p || p->pid == 0)
+        return -1;
+
+#ifdef _WIN32
+    if (p->h_process == NULL) return -1;
+    /* HIGH, never REALTIME: realtime starves the OS audio/GPU stack and
+     * makes games stutter or the whole desktop hang ("treo" unfriendly). */
+    DWORD cls = high ? HIGH_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
+    if (SetPriorityClass((HANDLE)p->h_process, cls))
+        return 0;
+    if (p->pid <= 0xFFFFFFFFULL) {
+        HANDLE h2 = OpenProcess(PROCESS_SET_INFORMATION |
+                                 PROCESS_QUERY_LIMITED_INFORMATION,
+                                 FALSE, (DWORD)p->pid);
+        if (h2 != NULL) {
+            BOOL ok = SetPriorityClass(h2, cls);
+            CloseHandle(h2);
+            return ok ? 0 : -1;
+        }
+    }
+    return -1;
+#else
+    /* nice -5 on boost, 0 back to normal. Unprivileged callers cannot
+     * lower nice (needs CAP_SYS_NICE): keep 0 and let the caller report
+     * "host priority: partial" - the guest-side boost tweaks still apply.
+     * ESRCH = process gone between lookups -> real error. */
+    errno = 0;
+    int rc = setpriority(PRIO_PROCESS, (id_t)p->pid, high ? -5 : 0);
+    if (rc == 0) return 0;
+    if (errno == EACCES || errno == EPERM) return 0;   /* tolerated */
+    return -1;
+#endif
+}
+
+/* ================================================================== */
 /* nx_proc_trim_memory                                                 */
 /* ================================================================== */
 

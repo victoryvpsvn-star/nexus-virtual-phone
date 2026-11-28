@@ -301,6 +301,31 @@ int nx_hv_detach_iso(const char *vm_name)
     return NX_HV_ERR_UNSUPPORTED;
 }
 
+int nx_hv_snap_save(const char *vm_name, const char *tag)
+{
+    (void)vm_name; (void)tag;
+    return NX_HV_ERR_UNSUPPORTED;
+}
+
+int nx_hv_snap_restore(const char *vm_name, const char *tag)
+{
+    (void)vm_name; (void)tag;
+    return NX_HV_ERR_UNSUPPORTED;
+}
+
+int nx_hv_snap_delete(const char *vm_name, const char *tag)
+{
+    (void)vm_name; (void)tag;
+    return NX_HV_ERR_UNSUPPORTED;
+}
+
+int nx_hv_snap_list(const char *vm_name, char *out, int out_len)
+{
+    (void)vm_name;
+    if (out && out_len > 0) out[0] = '\0';
+    return NX_HV_ERR_UNSUPPORTED;
+}
+
 int nx_hv_vm_delete(const char *vm_name, bool force)
 {
     (void)vm_name; (void)force;
@@ -1548,6 +1573,143 @@ int nx_hv_detach_iso(const char *vm_name)
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 20000);
     return hv_map_rc(rc, out);
+}
+
+/* ---- v3.2 snapshots (Checkpoints) -----------------------------------
+ * Tag charset is re-validated here (engine already checked): a tag is
+ * pasted into a PowerShell single-quoted literal via hv_cat_lit, and a
+ * hostile charset (quote, backtick, $) would break out of the quoting. */
+
+static int hv_snap_tag_ok(const char *tag)
+{
+    if (!tag || !tag[0]) return 0;
+    size_t n = strlen(tag);
+    if (n > 32 || tag[0] == '-') return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = tag[i];
+        if (c >= 'a' && c <= 'z') continue;
+        if (c >= 'A' && c <= 'Z') continue;
+        if (c >= '0' && c <= '9') continue;
+        if (c == '.' || c == '_' || c == '-') continue;
+        return 0;
+    }
+    return 1;
+}
+
+int nx_hv_snap_save(const char *vm_name, const char *tag)
+{
+    if (!vm_name || !hv_snap_tag_ok(tag)) return NX_HV_ERR;
+
+    char script[600];
+    int o = 0;
+    if (hv_cat(script, sizeof(script), &o,
+               "$ErrorActionPreference='SilentlyContinue';"
+               "$v=Get-VM -Name ") != 0) return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, vm_name) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o,
+               ";if(-not $v){'HVRES|ERR|novm';exit 1};"
+               "Checkpoint-VM -VM $v -SnapshotName ") != 0)
+        return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, tag) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o, ";'HVRES|OK|saved'") != 0)
+        return NX_HV_ERR;
+
+    char out[HV_PS_OUT_MAX];
+    int rc = hv_ps(script, out, (int)sizeof(out), 60000);
+    return hv_map_rc(rc, out);
+}
+
+int nx_hv_snap_restore(const char *vm_name, const char *tag)
+{
+    if (!vm_name || !hv_snap_tag_ok(tag)) return NX_HV_ERR;
+
+    /* Caller (engine) stops the VM first: Restore-VMSnapshot refuses a
+     * running VM. */
+    char script[600];
+    int o = 0;
+    if (hv_cat(script, sizeof(script), &o,
+               "$ErrorActionPreference='SilentlyContinue';"
+               "$s=Get-VMSnapshot -VMName ") != 0) return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, vm_name) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o, " -Name ") != 0)
+        return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, tag) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o,
+               ";if(-not $s){'HVRES|ERR|novm';exit 1};"
+               "Restore-VMSnapshot -VMSnapshot $s -Confirm:$false;"
+               "'HVRES|OK|restored'") != 0)
+        return NX_HV_ERR;
+
+    char out[HV_PS_OUT_MAX];
+    int rc = hv_ps(script, out, (int)sizeof(out), 120000);
+    return hv_map_rc(rc, out);
+}
+
+int nx_hv_snap_delete(const char *vm_name, const char *tag)
+{
+    if (!vm_name || !hv_snap_tag_ok(tag)) return NX_HV_ERR;
+
+    char script[600];
+    int o = 0;
+    if (hv_cat(script, sizeof(script), &o,
+               "$ErrorActionPreference='SilentlyContinue';"
+               "$s=Get-VMSnapshot -VMName ") != 0) return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, vm_name) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o, " -Name ") != 0)
+        return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, tag) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o,
+               ";if(-not $s){'HVRES|OK|gone';exit 0};"
+               "Remove-VMSnapshot -VMSnapshot $s -Confirm:$false;"
+               "'HVRES|OK|deleted'") != 0)
+        return NX_HV_ERR;
+
+    char out[HV_PS_OUT_MAX];
+    int rc = hv_ps(script, out, (int)sizeof(out), 60000);
+    return hv_map_rc(rc, out);
+}
+
+int nx_hv_snap_list(const char *vm_name, char *out, int out_len)
+{
+    if (!vm_name || !out || out_len < 1) return -1;
+    out[0] = '\0';
+
+    char script[512];
+    int o = 0;
+    if (hv_cat(script, sizeof(script), &o,
+               "$ErrorActionPreference='SilentlyContinue';"
+               "$s=Get-VMSnapshot -VMName ") != 0) return -1;
+    if (hv_cat_lit(script, sizeof(script), &o, vm_name) != 0)
+        return -1;
+    if (hv_cat(script, sizeof(script), &o,
+               ";if($s){$s | ForEach-Object { $_.Name }}") != 0)
+        return -1;
+
+    char ps_out[HV_PS_OUT_MAX];
+    int rc = hv_ps(script, ps_out, (int)sizeof(ps_out), 30000);
+    if (rc != 0) return -1;
+
+    /* One name per line; skip blanks. Bounded copy, always NUL-ended. */
+    int count = 0, w = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(ps_out, "\r\n", &save); line;
+         line = strtok_r(NULL, "\r\n", &save)) {
+        if (!line[0]) continue;
+        size_t len = strlen(line);
+        if (w + (int)len + 2 > out_len) break;
+        if (w > 0) out[w++] = '\n';
+        memcpy(out + w, line, len);
+        w += (int)len;
+        out[w] = '\0';
+        count++;
+    }
+    return count;
 }
 
 int nx_hv_vm_delete(const char *vm_name, bool force)

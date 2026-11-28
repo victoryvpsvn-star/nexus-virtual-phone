@@ -200,6 +200,21 @@ int nx_hv_vm_restore(const char *vm_name, uint64_t *vmwp_pid_out);
 int nx_hv_attach_iso(const char *vm_name, const char *iso_path);
 int nx_hv_detach_iso(const char *vm_name);
 
+/* ---- v3.2 snapshots (Checkpoints) ---------------------------------- */
+/* Tag policy: [A-Za-z0-9._-]{1,32}, not starting with '-' (validated by
+ * the engine via game_boost.h before any call lands here; the functions
+ * re-check and refuse anything else - defense in depth, a tag is pasted
+ * into a PowerShell single-quoted literal).
+ * save   : Checkpoint-VM (VM may be running).
+ * restore: Restore-VMSnapshot (requires the VM to be OFF - the ENGINE
+ *          stops it first and restarts it after).
+ * delete : Remove-VMSnapshot (VM may be running).
+ * list   : one tag per line into out, returns count or -1. */
+int nx_hv_snap_save(const char *vm_name, const char *tag);
+int nx_hv_snap_restore(const char *vm_name, const char *tag);
+int nx_hv_snap_delete(const char *vm_name, const char *tag);
+int nx_hv_snap_list(const char *vm_name, char *out, int out_len);
+
 /* Remove the VM (VM configuration; the VHDX is deleted by the engine as
  * part of the instance directory). force: also Stop/Turn-Off first. */
 int nx_hv_vm_delete(const char *vm_name, bool force);

@@ -1,12 +1,12 @@
 # Nexus Android Emulator
 
-![Version](https://img.shields.io/badge/version-3.1.0-3b82f6) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555) ![Language](https://img.shields.io/badge/language-C11-7c3aed) ![License](https://img.shields.io/badge/license-MIT-green)
+![Version](https://img.shields.io/badge/version-3.2.0-3b82f6) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555) ![Language](https://img.shields.io/badge/language-C11-7c3aed) ![License](https://img.shields.io/badge/license-MIT-green)
 
 An ultra-lightweight C-based manager for real Android virtual machines — **dual-backend: Hyper-V
 native on Windows (no QEMU download) or QEMU on Linux** — built for long-running, unattended
 ("treo") workloads with a watchdog, auto-restart backoff and anti-idle keep-alive.
 
-> **Giới thiệu nhanh (Tiếng Việt):** Nexus Android Emulator 3.1.0 chạy máy ảo Android **thật** trên
+> **Giới thiệu nhanh (Tiếng Việt):** Nexus Android Emulator 3.2.0 chạy máy ảo Android **thật** trên
 > hai backend: **Hyper-V native trên Windows — không cần tải QEMU** — hoặc **QEMU trên Linux** (và
 > Windows nếu bạn muốn). Chương trình quản lý (manager) viết bằng C chỉ vài trăm KB, dùng khoảng
 > 5–10 MB RAM khi rảnh. Nexus hỗ trợ **treo máy** (chạy game/app lâu dài không cần canh): watchdog
@@ -48,8 +48,10 @@ machine type, virtio devices and a qcow2 disk), installed from a real
 interfaces or the QEMU Machine Protocol (QMP), plus the Android Debug Bridge
 ([ADB](https://developer.android.com/tools/adb)).
 
-This is version 3.1.0 — the dual-backend release, plus the v3.1 "Mượt" (smoothness) pass:
-input turbo, fast screenshots and VM tuning. Version 2.0.0 was a ground-up rewrite and
+This is version 3.2.0 — the dual-backend release, the v3.1 "Mượt" (smoothness) pass
+(input turbo, fast screenshots, VM tuning) and the v3.2 "Boost" pass: **Game Boost**,
+**VM snapshots**, **live perf reporting** and a CI pipeline that boots a **real VM**
+(Alpine on QEMU) to integration-test every push. Version 2.0.0 was a ground-up rewrite and
 rebrand of the old "Soul Android Emulator 1.0.0": the v1 release made marketing claims it could
 not back ("5x faster than BlueStacks", "70% less RAM", "100+ features") and shipped a launcher
 dressed up as an engine. v2 deleted that approach entirely: the manager is honest about what it
@@ -133,6 +135,15 @@ This table documents the 2.0.0 rewrite (still true in 3.1.0):
   flags (`hpet=off`, `-cpu max`, `virtio-rng-pci`, `aio=io_uring` auto-probe,
   `cache=writeback` for the performance profile). Details in
   [docs/PERF.vi.md](docs/PERF.vi.md).
+- **Game Boost (v3.2)** — one switch, two halves: the VM process is raised to HIGH
+  priority (Windows) / `nice -5` (Linux), and the Android guest gets animations off,
+  Doze off, sustained-performance mode and a stay-awake screen through one fast-shell
+  line. Persisted per instance, re-applied on every start. `nexus boost <id> on`.
+- **VM snapshots (v3.2)** — save the whole machine state and restore it later
+  (`savevm`/`loadvm` inside the qcow2 on QEMU; checkpoints on Hyper-V): save before the
+  boss, retry in one command. `nexus snapshot save <id> <tag>`.
+- **Live perf (v3.2)** — `nexus perf <id>` (or the GUI Perf button): host CPU/RAM of the
+  VM process, uptime, turbo/boost state and the guest's loadavg + available memory.
 - **Treo stability suite** — watchdog thread supervises every running instance: crash detection,
   auto-restart with exponential backoff (30 s → 2 h, capped restart count), anti-idle keep-alive
   input on a configurable interval (10–3600 s, default 60 s), and daily scheduled restart at a
@@ -231,7 +242,7 @@ Full step-by-step instructions (Hyper-V enablement on Windows, WHPX/KVM for the 
 | Command | Description |
 |---|---|
 | `nexus help` | Show command help. |
-| `nexus version` | Print version (3.1.0) and build info. |
+| `nexus version` | Print version (3.2.0) and build info. |
 | `nexus doctor` | Environment diagnostics: ADB, acceleration (KVM/WHPX), QEMU tools for the qemu backend and the full Hyper-V report on Windows (module, hypervisor, admin, vmconnect, switch, edition). |
 | `nexus backend [qemu\|hyperv]` | Show the default backend for new instances, or set it (`nexus backend hyperv`). Existing instances keep their own persisted backend. |
 | `nexus hyperv status` | Deep Hyper-V environment report: module, hypervisor running, elevated token, vmconnect.exe path, virtual switch, Windows edition. |
@@ -256,6 +267,14 @@ Full step-by-step instructions (Hyper-V enablement on Windows, WHPX/KVM for the 
 | `nexus uninstall <id> <package>` | Uninstall a package by name, e.g. `com.example.app`. |
 | `nexus tap <id> <x> <y>` | Inject a tap at screen coordinates. |
 | `nexus swipe <id> <x1> <y1> <x2> <y2> [duration-ms]` | Inject a swipe gesture. |
+| `nexus turbo <id> [on\|off]` | Show or toggle turbo input (sendevent fast path, ~10x faster taps). |
+| `nexus boost <id> [on\|off]` | Game Boost: host HIGH priority + guest tweaks (animations/Doze off, sustained perf mode, screen stays awake). Persisted, re-applied on every start. |
+| `nexus perf <id>` | Live perf snapshot: host CPU/RAM of the VM process, uptime, turbo/boost state, guest loadavg + available memory. |
+| `nexus snapshot save <id> <tag>` | Save the whole VM state now (qcow2 `savevm` / Hyper-V checkpoint). Tag: `[A-Za-z0-9._-]{1,32}`. |
+| `nexus snapshot load <id> <tag>` | Restore a snapshot (QEMU: pause → loadvm → resume, instant; Hyper-V: stop → restore checkpoint → start, ~1 boot). |
+| `nexus snapshot list <id>` | List saved snapshots. |
+| `nexus snapshot delete <id> <tag>` | Delete one snapshot and reclaim disk space. |
+| `nexus pause <id>` / `nexus resume <id>` | Freeze / unfreeze the VM (QMP stop/cont on QEMU, Suspend/Resume-VM on Hyper-V). |
 | `nexus key <id> <keycode>` | Inject an Android key event (e.g. 4 = BACK, 3 = HOME). |
 | `nexus text <id> <text>` | Type text into the focused field. |
 | `nexus location <id> <lat> <lon>` | Set the GPS location of the instance. |
@@ -472,10 +491,25 @@ Artifacts: `build-windows/NexusAndroid.exe` (GUI), `build-windows/nexus.exe` (CL
 ## Continuous integration & releases
 
 [.github/workflows/build.yml](.github/workflows/build.yml) runs on every push to `main` and every
-pull request: it builds and tests on Linux, cross-compiles the Windows binaries with MinGW-w64, and
-runs the `nexus_tests` self-test suite. Pushing a `v*` tag builds both platforms and publishes a
-GitHub Release with the zipped Linux and Windows artifacts plus SHA-256 checksums. Release binaries
-are therefore always built by CI from source — nothing is hand-compiled.
+pull request, in four jobs:
+
+1. **Build & test (Linux)** — native build + the `nexus_tests` self-test suite (193 checks).
+2. **Cross-compile (Windows x64)** — MinGW-w64 static build of `nexus.exe` + `NexusAndroid.exe`.
+3. **VM test (real QEMU + Alpine)** — the v3.2 headline job: after building, CI boots a
+   **real virtual machine** (Alpine Linux on QEMU/TCG, since hosted runners have no nested
+   KVM) and drives the manager end to end for 17 steps: import ISO → create → start → wait
+   RUNNING → QMP screenshot → pause/resume → snapshot save/list/load/delete → game boost →
+   perf report → **crash injection** (`kill -9` the QEMU pid) → watchdog auto-restart →
+   stop → delete. This job already caught three real bugs during the v3.2 cycle (QEMU 10
+   dropped the `virtio-gpu` alias, the `info snapshots` table format changed, and the CLI
+   lacked `pause`/`resume`) — exactly the class of bug a mock-QEMU unit test can never find.
+4. **Windows smoke (Wine)** — the cross-compiled binaries run under Wine: the full test
+   suite plus a CLI round-trip (version, list, create, boost, perf, delete), exercising the
+   Win32 code paths (UTF-8 paths, manager lock, store IO) in CI without a Windows runner.
+
+Pushing a `v*` tag requires ALL FOUR jobs green and publishes a GitHub Release with the
+zipped Linux and Windows artifacts plus SHA-256 checksums. Release binaries are therefore
+always built and integration-tested by CI from source — nothing is hand-compiled.
 
 ## FAQ
 

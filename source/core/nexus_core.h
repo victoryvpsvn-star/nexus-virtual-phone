@@ -46,9 +46,9 @@
 /* ------------------------------------------------------------------ */
 
 #define NEXUS_VERSION_MAJOR 3
-#define NEXUS_VERSION_MINOR 1
+#define NEXUS_VERSION_MINOR 2
 #define NEXUS_VERSION_PATCH 0
-#define NEXUS_VERSION_STRING "3.1.0"
+#define NEXUS_VERSION_STRING "3.2.0"
 #define NEXUS_APP_NAME       "Nexus Android Emulator"
 #define NEXUS_APP_SLUG       "nexus"
 
@@ -134,6 +134,7 @@ typedef struct {
     bool     keep_alive;                 /* anti-idle input              */
     bool     low_priority;               /* background priority          */
     bool     input_turbo;                /* v3.1: sendevent fast input   */
+    bool     game_boost;                 /* v3.2: high prio + guest tune */
 
     /* Hyper-V: manual ADB endpoint override ("192.168.77.50"). Empty =
      * auto-discover the guest IP by MAC. Ignored by the QEMU backend. */
@@ -289,6 +290,48 @@ NEXUS_API int nexus_set_location(int id, double lat, double lon);
  * files stay OFF until "nexus turbo <id> on". */
 NEXUS_API int nexus_set_turbo(int id, int enabled);   /* 1 on / 0 off    */
 NEXUS_API int nexus_get_turbo(int id);                /* 1/0, -1 unknown */
+
+/* ------------------------------------------------------------------ */
+/* Game Boost (v3.2)                                                   */
+/* ------------------------------------------------------------------ */
+
+/* One switch, two halves (both best-effort, both honest in the log):
+ *   host  - VM process priority HIGH (Win) / nice -5 (Linux, may be
+ *           denied for unprivileged users; the engine logs it).
+ *   guest - one adb shell line: animation scales 0, Doze off, sustained
+ *           performance mode on (Android 11+), screen stays awake.
+ *           Non-Android guests simply reject the line (logged WARN) -
+ *           the host half of the boost stays active.
+ * Persisted per instance and re-applied on every start.
+ * nexus_set_boost returns 0 when the flag was stored (hard fail -1);
+ * nexus_get_boost returns 1/0, -1 unknown instance. */
+NEXUS_API int nexus_set_boost(int id, int enabled);    /* 1 on / 0 off    */
+NEXUS_API int nexus_get_boost(int id);                 /* 1/0, -1 unknown */
+
+/* Live perf snapshot (host CPU/RAM of the VM process, uptime, config,
+ * turbo/boost state, guest loadavg + MemAvailable when ADB is up).
+ * Writes a bounded multi-line report into out. 0 ok, -1 not running /
+ * unknown instance (out still gets a short reason when possible). */
+NEXUS_API int nexus_perf_report(int id, char *out, int out_len);
+
+/* ------------------------------------------------------------------ */
+/* Snapshots (v3.2): save the whole VM state, restore it later         */
+/* ------------------------------------------------------------------ */
+
+/* Tag policy: [A-Za-z0-9._-]{1,32}, not starting with '-'. QEMU stores
+ * internal snapshots inside the qcow2 disk (savevm); Hyper-V uses
+ * Checkpoint-VM. 0 ok, -1 error (instance unknown, VM not running for
+ * save, tag invalid, or the backend refused). */
+NEXUS_API int nexus_snapshot_save(int id, const char *tag);
+/* QEMU: pauses the VM, loadvm, resumes. Hyper-V: stops the VM, restores
+ * the checkpoint, starts it again ("time travel", ~1 boot). 0 ok. */
+NEXUS_API int nexus_snapshot_load(int id, const char *tag);
+/* Delete one snapshot (disk space is reclaimed on the next GC by the
+ * backend). 0 ok. */
+NEXUS_API int nexus_snapshot_delete(int id, const char *tag);
+/* Write one tag per line into out. Returns the count (0 = none), -1 on
+ * error. */
+NEXUS_API int nexus_snapshot_list(int id, char *out, int out_len);
 
 /* ------------------------------------------------------------------ */
 /* Macros (record/playback with real timing)                           */

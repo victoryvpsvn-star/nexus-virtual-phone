@@ -45,3 +45,9 @@ nexus.lock
 *.pid
 events.log
 serial.log
+
+# CI VM test artifacts
+.ci-home/
+ci-shot.png
+ci-watch.log
+alpine-virt.iso

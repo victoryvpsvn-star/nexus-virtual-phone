@@ -1,4 +1,4 @@
-name: Build
+name: CI
 
 on:
   push:
@@ -76,12 +76,118 @@ jobs:
             build-windows/NexusAndroid.exe
 
   # ---------------------------------------------------------------- #
+  # VM integration test: build, then boot a REAL VM (QEMU + Alpine)  #
+  # and drive the manager end to end. TCG only - hosted runners have #
+  # no nested KVM. See scripts/ci_vm_test.sh for the step list.      #
+  # ---------------------------------------------------------------- #
+  test-vm-linux:
+    name: VM test (real QEMU + Alpine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install QEMU + build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake build-essential qemu-system-x86 qemu-utils
+
+      - name: Build (Release)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Run self-tests first
+        run: ./build/nexus_tests
+
+      - name: Download Alpine-virt ISO (pinned)
+        run: |
+          curl -fL --retry 3 -o alpine-virt.iso \
+            https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-virt-3.20.3-x86_64.iso
+          echo "81df854fbd7327d293c726b1eeeb82061d3bc8f5a86a6f77eea720f6be372261  alpine-virt.iso" \
+            | sha256sum -c -
+
+      - name: VM integration test (boot, snapshot, boost, crash-restart)
+        env:
+          NEXUS_BIN: ${{ github.workspace }}/build/nexus
+          ALPINE_ISO: ${{ github.workspace }}/alpine-virt.iso
+        run: bash scripts/ci_vm_test.sh
+
+      - name: Dump VM logs on failure
+        if: failure()
+        run: |
+          echo "=== ci-watch.log ==="
+          cat ci-watch.log 2>/dev/null || true
+          echo "=== data dir tree ==="
+          find .ci-home/.nexus-android -maxdepth 3 -type f 2>/dev/null || true
+          for f in .ci-home/.nexus-android/logs/* \
+                   .ci-home/.nexus-android/instances/*/logs/* \
+                   .ci-home/.nexus-android/instances/*/events.log; do
+            echo "=== $f ==="
+            tail -40 "$f" 2>/dev/null || true
+          done
+
+  # ---------------------------------------------------------------- #
+  # Windows smoke test: run the cross-compiled binaries under Wine   #
+  # (a Windows-on-Linux VM of sorts). Exercises the Win32 code paths #
+  # - UTF-8 paths, manager lock, store IO, console CLI - in CI       #
+  # without a Windows runner.                                        #
+  # ---------------------------------------------------------------- #
+  test-windows-wine:
+    name: Windows smoke (Wine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake mingw-w64 wine64
+
+      - name: Configure (MinGW-w64)
+        run: |
+          cmake -S . -B build-windows \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc
+
+      - name: Build
+        run: cmake --build build-windows --parallel
+
+      - name: Wine warmup
+        run: |
+          wine64 --version
+          wine64 boot --update >/dev/null 2>&1 || true
+
+      - name: Run self-tests under Wine
+        run: wine64 build-windows/nexus_tests.exe
+
+      - name: CLI smoke under Wine
+        run: |
+          set -e
+          wine64 build-windows/nexus.exe version
+          wine64 build-windows/nexus.exe list
+          wine64 build-windows/nexus.exe create WineSmoke >/dev/null 2>&1
+          wine64 build-windows/nexus.exe info 1 | grep -i "WineSmoke"
+          wine64 build-windows/nexus.exe boost 1 on
+          wine64 build-windows/nexus.exe boost 1 | grep -i "ON"
+          wine64 build-windows/nexus.exe perf 1 | grep -i "game boost"
+          wine64 build-windows/nexus.exe delete 1 -y >/dev/null 2>&1
+
+      - name: GUI exe sanity (PE check, no launch)
+        run: |
+          file build-windows/NexusAndroid.exe | grep -i "PE32+"
+
+  # ---------------------------------------------------------------- #
   # Release: only on v* tags, packages both platforms                #
   # ---------------------------------------------------------------- #
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-windows, test-vm-linux, test-windows-wine]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -505,6 +505,8 @@ static const HelpRow HELP_INST[] = {
     { "start <id>",              "Start an instance" },
     { "stop <id> [--force]",     "Stop an instance (graceful, or force-kill)" },
     { "restart <id>",            "Restart an instance" },
+    { "pause <id>",               "Freeze the VM (QMP stop / Suspend-VM)" },
+    { "resume <id>",              "Unfreeze a paused VM" },
     { "delete <id> [-y]",        "Delete an instance (asks for confirmation, or -y)" },
     { "clone <id> <new_name>",   "Clone an instance under a new name" },
     { "treo <id> on|off",        "Toggle treo (AFK) stability mode" },
@@ -533,7 +535,16 @@ static const HelpRow HELP_CTRL[] = {
     { "key <id> <keycode>",              "Send an Android key event (4 = BACK, 3 = HOME)" },
     { "text <id> <text>",                "Type text into the focused field" },
     { "turbo <id> [on|off]",             "Show or toggle turbo input (sendevent, ~10x faster taps)" },
+    { "boost <id> [on|off]",             "Game Boost: host HIGH priority + guest tweaks (animations off, no Doze)" },
+    { "perf <id>",                       "Live perf snapshot: host CPU/RAM, uptime, guest load & free memory" },
     { "location <id> <lat> <lng>",       "Set GPS location (may be unsupported by the engine)" },
+};
+
+static const HelpRow HELP_SNAP[] = {
+    { "snapshot save <id> <tag>",    "Save the whole VM state now (qcow2 savevm / Hyper-V checkpoint)" },
+    { "snapshot load <id> <tag>",    "Restore a snapshot (QEMU: instant; Hyper-V: ~1 boot)" },
+    { "snapshot list <id>",          "List saved snapshots" },
+    { "snapshot delete <id> <tag>",  "Delete one snapshot and reclaim disk space" },
 };
 
 static const HelpRow HELP_MACRO[] = {
@@ -605,6 +616,9 @@ static void print_usage_full(void)
     printf("Device control and capture:\n");
     print_help_rows(sizeof(HELP_CTRL) / sizeof(HELP_CTRL[0]), HELP_CTRL);
     printf("\n");
+    printf("Snapshot commands (v3.2 - save the whole VM, restore later):\n");
+    print_help_rows(sizeof(HELP_SNAP) / sizeof(HELP_SNAP[0]), HELP_SNAP);
+    printf("\n");
     printf("Macro commands:\n");
     print_help_rows(sizeof(HELP_MACRO) / sizeof(HELP_MACRO[0]), HELP_MACRO);
     printf("\n");
@@ -637,6 +651,10 @@ static void print_usage_full(void)
     printf("  nexus swipe 1 100 100 400 400 300\n");
     printf("  nexus text 1 \"hello world\"\n");
     printf("  nexus turbo 1 on\n");
+    printf("  nexus boost 1 on\n");
+    printf("  nexus perf 1\n");
+    printf("  nexus snapshot save 1 before-boss\n");
+    printf("  nexus snapshot load 1 before-boss\n");
     printf("  nexus screenshot 1\n");
     printf("  nexus macro record 1 login\n");
     printf("  nexus macro stop 1 login\n");
@@ -1432,6 +1450,46 @@ static int cmd_restart(int nargs, char **args)
     return CLI_EXIT_OK;
 }
 
+/* v3.2: pause/resume reach the engine APIs that already existed for
+ * the GUI (QMP stop/cont on QEMU, Suspend/Resume-VM on Hyper-V). */
+static int cmd_pause(int nargs, char **args)
+{
+    int id, rc;
+    bool dummy;
+    NexusInstanceInfo inf;
+
+    if (scan_id_only("usage: nexus pause <id>", NULL, nargs, args,
+                     &id, &dummy, &rc))
+        return rc;
+    if (nexus_pause_instance(id) != 0)
+        return fail_engine(id, "pausing instance failed (is it running?)",
+                           VI_ENGINE);
+    if (nexus_get_instance_info(id, &inf) == 0)
+        printf("Instance %d paused (state: %s)\n", id, state_name(inf.state));
+    else
+        printf("Instance %d paused\n", id);
+    return CLI_EXIT_OK;
+}
+
+static int cmd_resume(int nargs, char **args)
+{
+    int id, rc;
+    bool dummy;
+    NexusInstanceInfo inf;
+
+    if (scan_id_only("usage: nexus resume <id>", NULL, nargs, args,
+                     &id, &dummy, &rc))
+        return rc;
+    if (nexus_resume_instance(id) != 0)
+        return fail_engine(id, "resuming instance failed (is it paused?)",
+                           VI_ENGINE);
+    if (nexus_get_instance_info(id, &inf) == 0)
+        printf("Instance %d resumed (state: %s)\n", id, state_name(inf.state));
+    else
+        printf("Instance %d resumed\n", id);
+    return CLI_EXIT_OK;
+}
+
 static int cmd_delete(int nargs, char **args)
 {
     int id = -1;
@@ -2199,6 +2257,164 @@ static int cmd_turbo(int nargs, char **args)
     return CLI_EXIT_OK;
 }
 
+/* v3.2: Game Boost. 'nexus boost <id> [on|off]' - no arg = status. */
+static int cmd_boost(int nargs, char **args)
+{
+    int id = -1;
+    bool on = false;
+    bool have_on = false;
+    long v;
+    NexusInstanceInfo inf;
+
+    if (nargs < 1)
+        return usage_err("usage: nexus boost <id> [on|off]", VI_MISSING);
+
+    for (int i = 0; i < nargs; i++) {
+        const char *a = args[i];
+        if (a[0] == '-' && a[1] != '\0' && i > 0) {
+            char en[160];
+            snprintf(en, sizeof(en), "nexus boost: unknown option '%s'", a);
+            return usage_err(en, VI_USAGE);
+        }
+        if (i == 0) {
+            if (!parse_long_arg(a, &v) || v < 1 || v > CLI_MAX_ID)
+                return usage_err("nexus boost: <id> must be a positive integer", VI_NUMBER);
+            id = (int)v;
+        } else if (!have_on) {
+            if (ci_eq(a, "on"))       { on = true;  have_on = true; }
+            else if (ci_eq(a, "off")) { on = false; have_on = true; }
+            else return usage_err("nexus boost: expected 'on' or 'off'", VI_USAGE);
+        } else {
+            return usage_err("nexus boost: too many arguments (usage: nexus boost <id> [on|off])", VI_USAGE);
+        }
+    }
+    if (id < 1)
+        return usage_err("usage: nexus boost <id> [on|off]", VI_MISSING);
+
+    if (require_info(id, &inf) != 0)
+        return CLI_EXIT_ERROR;
+
+    if (have_on) {
+        if (nexus_set_boost(id, on ? 1 : 0) != 0)
+            return fail_engine(id, "toggling game boost failed", VI_ENGINE);
+        if (on) {
+            printf("Game Boost ON for instance %d '%s'\n", id, inf.config.name);
+            printf("  host : VM process priority raised (HIGH on Windows, nice -5 on Linux)\n");
+            printf("  guest: animations off, Doze off, sustained performance mode, screen stays awake\n");
+            printf("  note : guest tweaks need Android + ADB up; non-Android guests keep the host boost\n");
+        } else {
+            printf("Game Boost OFF for instance %d '%s' (priority and guest settings restored)\n",
+                   id, inf.config.name);
+        }
+        return CLI_EXIT_OK;
+    }
+
+    {
+        int boost = nexus_get_boost(id);
+        if (boost != 0 && boost != 1)
+            boost = inf.config.game_boost ? 1 : 0;
+        printf("Game Boost: %s\n", boost ? "ON" : "OFF");
+        if (boost)
+            printf("Applied on every start (host priority high + guest tweaks)\n");
+        else
+            printf("Enable with: nexus boost %d on\n", id);
+    }
+    return CLI_EXIT_OK;
+}
+
+/* v3.2: perf snapshot. */
+static int cmd_perf(int nargs, char **args)
+{
+    int id, rc;
+    bool dummy;
+    char report[2048];
+
+    if (scan_id_only("usage: nexus perf <id>", NULL, nargs, args, &id, &dummy, &rc))
+        return rc;
+
+    if (nexus_perf_report(id, report, (int)sizeof(report)) != 0)
+        return fail_engine(id, "perf report failed (is the instance known?)",
+                           VI_ENGINE);
+    printf("%s", report);
+    return CLI_EXIT_OK;
+}
+
+/* v3.2: snapshots. 'nexus snapshot <save|load|list|delete> <id> [tag]' */
+static int cmd_snapshot(int nargs, char **args)
+{
+    NexusInstanceInfo inf;
+    long v;
+    int id = -1;
+    const char *sub = NULL, *tag = NULL;
+
+    if (nargs < 2)
+        return usage_err("usage: nexus snapshot <save|load|list|delete> <id> [tag]",
+                         VI_MISSING);
+
+    sub = args[0];
+    if (!ci_eq(sub, "save") && !ci_eq(sub, "load") &&
+        !ci_eq(sub, "list") && !ci_eq(sub, "delete") &&
+        !ci_eq(sub, "del")  && !ci_eq(sub, "rm"))
+        return usage_err("nexus snapshot: expected save | load | list | delete",
+                         VI_USAGE);
+
+    if (!parse_long_arg(args[1], &v) || v < 1 || v > CLI_MAX_ID)
+        return usage_err("nexus snapshot: <id> must be a positive integer",
+                         VI_NUMBER);
+    id = (int)v;
+
+    if (ci_eq(sub, "list")) {
+        if (nargs > 2)
+            return usage_err("nexus snapshot list takes no tag argument", VI_USAGE);
+    } else {
+        if (nargs < 3)
+            return usage_err("usage: nexus snapshot <save|load|delete> <id> <tag>",
+                             VI_MISSING);
+        if (nargs > 3)
+            return usage_err("nexus snapshot: too many arguments", VI_USAGE);
+        tag = args[2];
+    }
+
+    if (require_info(id, &inf) != 0)
+        return CLI_EXIT_ERROR;
+
+    if (ci_eq(sub, "list")) {
+        char out[4096];
+        int count = nexus_snapshot_list(id, out, (int)sizeof(out));
+        if (count < 0)
+            return fail_engine(id, "listing snapshots failed (is the VM running?)",
+                               VI_ENGINE);
+        if (count == 0 || !out[0]) {
+            printf("No snapshots on instance %d '%s' yet\n", id, inf.config.name);
+            printf("Create one: nexus snapshot save %d <tag>\n", id);
+            return CLI_EXIT_OK;
+        }
+        printf("Snapshots on instance %d '%s' (%d):\n", id, inf.config.name, count);
+        printf("%s\n", out);
+        return CLI_EXIT_OK;
+    }
+
+    if (ci_eq(sub, "save")) {
+        if (nexus_snapshot_save(id, tag) != 0)
+            return fail_engine(id, "saving snapshot failed (VM running? tag [A-Za-z0-9._-] max 32?)",
+                               VI_ENGINE);
+        printf("Snapshot '%s' saved on instance %d '%s'\n", tag, id, inf.config.name);
+        return CLI_EXIT_OK;
+    }
+    if (ci_eq(sub, "load")) {
+        if (nexus_snapshot_load(id, tag) != 0)
+            return fail_engine(id, "restoring snapshot failed (snapshot exists?)",
+                               VI_ENGINE);
+        printf("Snapshot '%s' restored on instance %d '%s'\n", tag, id, inf.config.name);
+        return CLI_EXIT_OK;
+    }
+    /* delete */
+    if (nexus_snapshot_delete(id, tag) != 0)
+        return fail_engine(id, "deleting snapshot failed", VI_ENGINE);
+    printf("Snapshot '%s' deleted on instance %d '%s'\n", tag, id, inf.config.name);
+    return CLI_EXIT_OK;
+}
+
 static int cmd_location(int nargs, char **args)
 {
     long id;
@@ -2636,6 +2852,8 @@ int cli_main(int argc, char **argv)
     else if (strcmp(cmd, "start") == 0)         rc = cmd_start(n, a);
     else if (strcmp(cmd, "stop") == 0)          rc = cmd_stop(n, a);
     else if (strcmp(cmd, "restart") == 0)       rc = cmd_restart(n, a);
+    else if (strcmp(cmd, "pause") == 0)         rc = cmd_pause(n, a);
+    else if (strcmp(cmd, "resume") == 0)        rc = cmd_resume(n, a);
     else if (strcmp(cmd, "delete") == 0)        rc = cmd_delete(n, a);
     else if (strcmp(cmd, "clone") == 0)         rc = cmd_clone(n, a);
     else if (strcmp(cmd, "treo") == 0)          rc = cmd_treo(n, a);
@@ -2649,6 +2867,9 @@ int cli_main(int argc, char **argv)
     else if (strcmp(cmd, "key") == 0)           rc = cmd_key(n, a);
     else if (strcmp(cmd, "text") == 0)          rc = cmd_text(n, a);
     else if (strcmp(cmd, "turbo") == 0)         rc = cmd_turbo(n, a);
+    else if (strcmp(cmd, "boost") == 0)         rc = cmd_boost(n, a);
+    else if (strcmp(cmd, "perf") == 0)          rc = cmd_perf(n, a);
+    else if (strcmp(cmd, "snapshot") == 0)      rc = cmd_snapshot(n, a);
     else if (strcmp(cmd, "location") == 0)      rc = cmd_location(n, a);
     else if (strcmp(cmd, "macro") == 0)         rc = cmd_macro(n, a);
     else if (strcmp(cmd, "image") == 0)         rc = cmd_image(n, a);

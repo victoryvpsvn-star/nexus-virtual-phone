@@ -3,6 +3,61 @@
 All notable changes to this project are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.2.0] — 2026-11-28 — "Boost"
+
+**The game-ready release: Game Boost, VM snapshots, live perf, and CI that boots a real VM.**
+
+### Added
+
+- **Game Boost** (`nexus boost <id> [on|off]`, GUI Boost button): one persisted switch with
+  two halves. Host: the VM process is raised to HIGH priority (Windows `HIGH_PRIORITY_CLASS`,
+  never REALTIME - that starves the OS audio/GPU stack) or `nice -5` on Linux (best effort,
+  tolerated when unprivileged). Guest: one fast-shell adb line turns all three Android
+  animation scales off, disables Doze, enables sustained-performance mode (Android 11+,
+  harmlessly rejected elsewhere) and keeps the screen awake while plugged. Non-Android
+  guests reject the line (logged WARN) and keep the host half - boost never hard-fails on
+  a non-Android guest. Re-applied automatically on every instance start (QEMU spawn and
+  Hyper-V vmwp paths).
+- **VM snapshots** (`nexus snapshot save|load|list|delete`): QEMU stores internal snapshots
+  inside the qcow2 (`savevm`/`loadvm` via QMP human-monitor-command; load = pause, loadvm,
+  resume and never leaves the VM frozen); Hyper-V uses Checkpoint-VM (load = stop, restore
+  checkpoint, start - the "time travel" path). Tags are validated to `[A-Za-z0-9._-]{1,32}`
+  (never a leading `-`), re-validated in the Hyper-V backend before the value is pasted
+  into a PowerShell single-quoted literal. The list parser understands BOTH the QEMU <= 9
+  numeric-id table and the QEMU 10 `--` id table, JSON-unescaping the QMP response.
+- **Live perf** (`nexus perf <id>`, GUI Perf button): host CPU% (fresh two-sample
+  measurement, ~400 ms, so a one-shot CLI shows a real number), host RAM, uptime, config,
+  turbo/boost state, and the guest's loadavg + MemAvailable through one fast-shell round
+  trip when ADB is up ("n/a" honestly when not).
+- **CLI**: `pause <id>` / `resume <id>` (the engine APIs existed for the GUI; the CLI never
+  exposed them - the VM CI test caught the gap).
+- **CI**: new `test-vm-linux` job boots a REAL VM (Alpine-virt 3.20.3 ISO, pinned by
+  SHA-256, on QEMU TCG) and runs a 17-step end-to-end script
+  ([scripts/ci_vm_test.sh](../scripts/ci_vm_test.sh)): import, create, start, wait RUNNING,
+  QMP screenshot, pause/resume, snapshot round-trip, game boost, perf, **crash injection**
+  (kill -9 QEMU) and watchdog auto-restart verification, stop, delete. New
+  `test-windows-wine` job runs the full test suite and a CLI round-trip under Wine.
+  Releases now require all four CI jobs green.
+
+### Fixed
+
+- **QEMU 10 compatibility (caught by the new VM CI job)**: QEMU 10 removed the short
+  `virtio-gpu`-style device aliases; the launcher now uses the canonical `virtio-gpu-pci`,
+  `virtio-tablet-pci`, `virtio-keyboard-pci`, `virtio-balloon-pci` names that work across
+  QEMU 6..10. On QEMU 10 the old args made every instance die at startup.
+- Snapshot list returned nothing on QEMU 10 (`--` id column vs the old numeric one).
+- A paused VM adopted by a fresh manager process showed as RUNNING; `nexus resume` then
+  refused to run. Adoption now keeps the PAUSED state and resume accepts any live VM
+  (QMP `cont` is idempotent).
+- `nexus perf` title line ran into the state line (missing newline).
+
+### Tests
+
+- 193 checks (was 130): boost script builder + guest perf parsers (loadavg, MemAvailable),
+  snapshot tag validation, JSON unescape, QMP return extraction, HMP table parsing (both
+  QEMU 9 and 10 formats, dedupe, cap), game_boost store round-trip incl. the persisted
+  `instances.json` text, boost/snapshot/perf engine API lifecycle. ASAN+UBSAN clean.
+
 ## [3.1.0] — 2026-11-28 — "Mượt"
 
 **The smoothness release: input latency, screenshot speed, VM tuning.** v3.1 attacks the three

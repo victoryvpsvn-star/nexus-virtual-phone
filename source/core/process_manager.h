@@ -62,6 +62,14 @@ int nx_proc_kill(NxProcess *p);
  * 0 ok. */
 int nx_proc_set_priority_low(const NxProcess *p, bool low);
 
+/* v3.2 Game Boost: raise/restore scheduling priority.
+ * Windows: HIGH_PRIORITY_CLASS (never REALTIME - that starves the OS
+ * and the GPU/audio stack and makes games stutter). Linux: nice -5,
+ * best effort (unprivileged callers without CAP_SYS_NICE keep 0 -
+ * not an error, the caller reports "partial").
+ * 0 ok, -1 bad handle/args. */
+int nx_proc_set_priority_high(const NxProcess *p, bool high);
+
 /* Trim child working set (Windows K32EmptyWorkingSet; Linux: no-op, returns 0).
  * 0 ok. */
 int nx_proc_trim_memory(const NxProcess *p);

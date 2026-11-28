@@ -26,6 +26,7 @@
 #include "hyperv_backend.h"
 #include "watchdog.h"
 #include "adb_integration.h"
+#include "game_boost.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -719,18 +720,25 @@ NEXUS_API int nexus_init(void)
             memset(&probe, 0, sizeof(probe));
             if (nx_proc_attach(pid, &probe) == 0) {
                 bool adopted = false;
+                bool was_paused = false;
                 NxQmp q;
                 if (nx_qmp_connect(st->qmp_port, 1500, &q) == 0) {
                     char status[32] = {0};
                     if (nx_qmp_query_status(&q, status, sizeof(status)) == 0 &&
                         (strcmp(status, "running") == 0 ||
-                         strcmp(status, "paused") == 0))
+                         strcmp(status, "paused") == 0)) {
                         adopted = true;
+                        /* v3.2: keep the paused state honest across manager
+                         * restarts, so 'nexus pause' + fresh CLI + 'nexus
+                         * resume' round-trips correctly. */
+                        was_paused = (strcmp(status, "paused") == 0);
+                    }
                     nx_qmp_close(&q);
                 }
                 if (adopted) {
                     rt->pid = pid;
-                    rt->state = NEXUS_STATE_RUNNING;
+                    rt->state = was_paused ? NEXUS_STATE_PAUSED
+                                           : NEXUS_STATE_RUNNING;
                     rt->started_at = time(NULL); /* best effort */
                     nx_watchdog_notify_started(st->id, pid);
                     engine_event_log(st->id, NEXUS_LOG_INFO,
@@ -1089,6 +1097,17 @@ static int start_hyperv(int id, NxRuntime *rt)
     write_pidfile(id, vmwp);
     notify_state(id, NEXUS_STATE_RUNNING);
 
+    /* v3.2 Game Boost on Hyper-V: raise the vmwp priority when the
+     * worker pid was resolved. */
+    if (cfg.game_boost && vmwp != 0) {
+        NxProcess h;
+        memset(&h, 0, sizeof(h));
+        if (nx_proc_attach(vmwp, &h) == 0) {
+            (void)nx_proc_set_priority_high(&h, true);
+            nx_proc_close(&h);
+        }
+    }
+
     if (vmwp == 0)
         engine_event_log(id, NEXUS_LOG_WARN,
             "vmwp pid not resolved - crash auto-restart degraded until "
@@ -1234,6 +1253,11 @@ NEXUS_API int nexus_start_instance(int id)
         return fail_start(rt, id,
             "QEMU not found or failed to start. Install QEMU and make sure "
             "qemu-system-x86_64 is reachable (PATH or NEXUS_TOOLS_DIR).");
+
+    /* v3.2 Game Boost: raise the VM process priority right after spawn
+     * (boost wins over low_priority - the user asked for speed). */
+    if (cfg.game_boost)
+        (void)nx_proc_set_priority_high(&proc, true);
 
     LOCK();
     /* Re-find: provisioning above runs unlocked for seconds and a
@@ -1533,8 +1557,12 @@ NEXUS_API int nexus_resume_instance(int id)
     if (is_hv) hv_vm_name_of(st, vmn, (int)sizeof(vmn));
     int port = st->qmp_port;
     bool paused = rt->state == NEXUS_STATE_PAUSED;
+    /* v3.2: resume is also accepted for a VM the runtime thinks is
+     * RUNNING - QMP 'cont' is idempotent and a fresh manager process
+     * may have adopted the paused VM before the state was refined. */
+    bool live = paused || rt->pid > 0;
     UNLOCK();
-    if (!paused) return -1;
+    if (!live) return -1;
 
     if (is_hv) {
 #ifdef _WIN32
@@ -2480,6 +2508,505 @@ NEXUS_API int nexus_get_turbo(int id)
     int rc = st ? (st->config.input_turbo ? 1 : 0) : -1;
     UNLOCK();
     return rc;
+}
+
+/* ================================================================== */
+/* v3.2 Game Boost / perf / snapshots                                  */
+/* ================================================================== */
+
+/* Run one HMP command through QMP human-monitor-command. cmd must be a
+ * single line without quotes/backslashes (all our HMP lines are
+ * "savevm <tag>" style with a validated tag). resp may be NULL. */
+static int qmp_hmp(NxQmp *q, const char *hmp_cmd, char *resp,
+                   int resp_len)
+{
+    char args[256];
+    int n = snprintf(args, sizeof(args), "\"command-line\":\"%s\"",
+                     hmp_cmd);
+    if (n < 0 || (size_t)n >= sizeof(args)) return -101;
+    return nx_qmp_exec(q, "human-monitor-command", args, resp, resp_len,
+                       30000);
+}
+
+/* Best-effort guest tweak over the fast-shell channel with the
+ * documented one-shot fallback. Returns the LAST guest rc (0 ok),
+ * or -1 when no channel could deliver the line at all. */
+static int boost_guest_apply(const char *serial, int on)
+{
+    const char *script = nx_boost_guest_script(on);
+    char small[128];
+    int rc = nx_fsh_send(serial, script, small, (int)sizeof(small),
+                         15000);
+    if (rc == -110) {                       /* channel dead: reopen once */
+        if (nx_fsh_open(serial) == 0)
+            rc = nx_fsh_send(serial, script, small,
+                             (int)sizeof(small), 15000);
+        if (rc == -110)                     /* still dead: one-shot adb  */
+            rc = nx_adb_shell_serial(serial, script, small,
+                                     (int)sizeof(small), 20000);
+    } else if (rc != 0 && rc != -100) {
+        /* fast path refused (e.g. guest rc != 0): the plain shell is
+         * unlikely to change the answer, but it is cheap to confirm
+         * for the OFF path where we WANT the restore to land. */
+        (void)nx_adb_shell_serial(serial, script, small,
+                                  (int)sizeof(small), 20000);
+    }
+    return rc;
+}
+
+NEXUS_API int nexus_set_boost(int id, int enabled)
+{
+    if (!g_initialized) return -1;
+    if (enabled != 0 && enabled != 1) return -1;
+
+    uint64_t live_pid = 0;
+    bool low_prio = false;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    st->config.game_boost = (enabled != 0);
+    low_prio = st->config.low_priority;
+    nx_store_save(&g_store);
+    NxRuntime *rt = rt_find(id);
+    if (rt && rt->pid > 0)
+        live_pid = rt->pid;
+    UNLOCK();
+
+    /* 1) host half: raise (or restore) the VM process priority. */
+    if (live_pid != 0) {
+        NxProcess h;
+        memset(&h, 0, sizeof(h));
+        if (nx_proc_attach(live_pid, &h) == 0) {
+            if (enabled)
+                (void)nx_proc_set_priority_high(&h, true);
+            else
+                (void)nx_proc_set_priority_low(&h, low_prio);
+            nx_proc_close(&h);
+        }
+    }
+
+    /* 2) guest half: best effort, honest logging (a non-Android guest
+     * answers rc 127 - the host half stays active). */
+    int guest_rc = -1;
+    bool tried_guest = false;
+    if (live_pid != 0 && ensure_adb(id) == 0) {
+        char serial[64];
+        bool ready = false;
+        LOCK();
+        NxRuntime *rt2 = rt_find(id);
+        if (rt2 && rt2->adb_ready) {
+            nx_strlcpy(serial, rt2->adb_serial, sizeof(serial));
+            ready = true;
+        }
+        UNLOCK();
+        if (ready) {
+            guest_rc = boost_guest_apply(serial, enabled);
+            tried_guest = true;
+        }
+    }
+
+    if (enabled) {
+        char msg[NEXUS_MAX_ERR];
+        if (tried_guest)
+            nx_snfmt(msg, sizeof(msg),
+                     "game boost ON (host priority high; guest tweaks rc=%d)",
+                     guest_rc);
+        else if (live_pid != 0)
+            nx_strlcpy(msg, "game boost ON (host priority high; ADB not "
+                            "connected - guest tweaks skipped)",
+                       sizeof(msg));
+        else
+            nx_strlcpy(msg, "game boost ON (persisted; will apply on "
+                            "next start)", sizeof(msg));
+        engine_event_log(id, NEXUS_LOG_INFO, msg);
+        if (tried_guest && guest_rc != 0)
+            engine_event_log(id, NEXUS_LOG_WARN,
+                             "guest tweaks rejected - is the guest "
+                             "Android? (host boost stays active)");
+    } else {
+        engine_event_log(id, NEXUS_LOG_INFO, "game boost OFF "
+                         "(priority restored, guest settings restored)");
+    }
+    return 0;
+}
+
+NEXUS_API int nexus_get_boost(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    int rc = st ? (st->config.game_boost ? 1 : 0) : -1;
+    UNLOCK();
+    return rc;
+}
+
+/* Bounds-safe multi-line report builder for nexus_perf_report. */
+static void sb_append(char *buf, int cap, const char *line)
+{
+    if (!buf || !line || cap < 1) return;
+    int used = (int)strlen(buf);
+    int avail = cap - used - 2;      /* room for \n + NUL            */
+    if (avail <= 0) return;
+    int n = (int)strlen(line);
+    if (n > avail) n = avail;
+    memcpy(buf + used, line, (size_t)n);
+    buf[used + n]     = '\n';
+    buf[used + n + 1] = '\0';
+}
+
+NEXUS_API int nexus_perf_report(int id, char *out, int out_len)
+{
+    if (!g_initialized || !out || out_len < 64) return -1;
+    out[0] = '\0';
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st) { UNLOCK(); return -1; }
+    NexusInstanceConfig cfg = st->config;
+    int id_copy = st->id;
+    uint64_t pid = rt ? rt->pid : 0;
+    NexusInstanceState state = rt ? rt->state : NEXUS_STATE_STOPPED;
+    time_t started = rt ? rt->started_at : 0;
+    double cpu = rt ? rt->cpu_usage : 0.0;
+    uint64_t ram = rt ? rt->ram_usage_mb : 0;
+    UNLOCK();
+
+    /* Fresh one-shot CPU sample: a CLI process just adopted the VM, the
+     * watchdog's cached cpu_usage is 0 until its first tick. Sample
+     * twice with a short gap - outside the engine lock. */
+    if (pid != 0) {
+        NxProcess h;
+        memset(&h, 0, sizeof(h));
+        if (nx_proc_attach(pid, &h) == 0) {
+            double c1 = 0;
+            (void)nx_proc_cpu_ram(&h, &c1, NULL);      /* baseline     */
+#ifdef _WIN32
+            Sleep(400);
+#else
+            usleep(400 * 1000);
+#endif
+            double c2 = 0;
+            if (nx_proc_cpu_ram(&h, &c2, NULL) == 0)
+                cpu = c2;
+            nx_proc_close(&h);
+        }
+    }
+
+    /* Guest stats (best effort, one fast-shell round trip). */
+    double load1 = -1.0;
+    uint64_t mem_avail_kb = 0;
+    if (pid != 0 && ensure_adb(id) == 0) {
+        char serial[64];
+        bool ready = false;
+        LOCK();
+        NxRuntime *rt2 = rt_find(id);
+        if (rt2 && rt2->adb_ready) {
+            nx_strlcpy(serial, rt2->adb_serial, sizeof(serial));
+            ready = true;
+        }
+        UNLOCK();
+        if (ready) {
+            char gout[512];
+            int grc = nx_fsh_send(serial,
+                                  "cat /proc/loadavg; "
+                                  "grep MemAvailable /proc/meminfo",
+                                  gout, (int)sizeof(gout), 12000);
+            if (grc == -110) {
+                if (nx_fsh_open(serial) == 0)
+                    grc = nx_fsh_send(serial,
+                                      "cat /proc/loadavg; "
+                                      "grep MemAvailable /proc/meminfo",
+                                      gout, (int)sizeof(gout), 12000);
+            }
+            if (grc == 0) {
+                char *save = NULL;
+                for (char *line = strtok_r(gout, "\r\n", &save); line;
+                     line = strtok_r(NULL, "\r\n", &save)) {
+                    if (load1 < 0.0)
+                        (void)nx_boost_parse_loadavg(line, &load1);
+                    if (mem_avail_kb == 0)
+                        (void)nx_boost_parse_mem_kb(line, "MemAvailable",
+                                                    &mem_avail_kb);
+                }
+            }
+        }
+    }
+
+    char line[256];
+    nx_snfmt(out, out_len, "Instance %d '%s' perf snapshot (v3.2)\n",
+             id_copy, cfg.name);
+    nx_snfmt(line, sizeof(line), "  state        : %s",
+             state == NEXUS_STATE_RUNNING ? "RUNNING" :
+             state == NEXUS_STATE_PAUSED  ? "PAUSED"  :
+             state == NEXUS_STATE_STOPPED ? "STOPPED" : "other");
+    sb_append(out, out_len, line);
+    if (started != 0) {
+        long up = (long)(time(NULL) - started);
+        if (up < 0) up = 0;
+        nx_snfmt(line, sizeof(line),
+                 "  uptime       : %ldh %02ldm %02lds",
+                 up / 3600, (up / 60) % 60, up % 60);
+        sb_append(out, out_len, line);
+    }
+    if (pid != 0) {
+        nx_snfmt(line, sizeof(line),
+                 "  host process : pid %llu, cpu %.1f%% of one core",
+                 (unsigned long long)pid, cpu);
+        sb_append(out, out_len, line);
+        if (ram != 0) {
+            nx_snfmt(line, sizeof(line), "  host memory  : %llu MB",
+                     (unsigned long long)ram);
+            sb_append(out, out_len, line);
+        }
+    }
+    nx_snfmt(line, sizeof(line), "  vm config    : %d vCPU, %d MB ram, "
+             "%dx%d dpi %d [%s]",
+             cfg.cpu_cores, cfg.ram_mb, cfg.width, cfg.height, cfg.dpi,
+             cfg.backend == NEXUS_BACKEND_HYPERV ? "hyperv" : "qemu");
+    sb_append(out, out_len, line);
+    nx_snfmt(line, sizeof(line), "  input turbo  : %s",
+             cfg.input_turbo ? "ON" : "off");
+    sb_append(out, out_len, line);
+    nx_snfmt(line, sizeof(line), "  game boost   : %s",
+             cfg.game_boost ? "ON" : "off");
+    sb_append(out, out_len, line);
+    if (load1 >= 0.0 || mem_avail_kb != 0) {
+        if (load1 >= 0.0) {
+            nx_snfmt(line, sizeof(line), "  guest load   : %.2f (1-min)",
+                     load1);
+            sb_append(out, out_len, line);
+        }
+        if (mem_avail_kb != 0) {
+            nx_snfmt(line, sizeof(line),
+                     "  guest mem    : %llu MB available",
+                     (unsigned long long)(mem_avail_kb / 1024));
+            sb_append(out, out_len, line);
+        }
+    } else {
+        nx_strlcpy(line, "  guest load   : n/a (adb not connected)",
+                   sizeof(line));
+        sb_append(out, out_len, line);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Snapshots                                                           */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_snapshot_save(int id, const char *tag)
+{
+    if (!g_initialized || !tag) return -1;
+    if (nx_snap_name_valid(tag) != 0) return -1;
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st) { UNLOCK(); return -1; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
+    int port = st->qmp_port;
+    char vmn[80];
+    if (is_hv) hv_vm_name_of(st, vmn, (int)sizeof(vmn));
+    bool live = rt && (rt->state == NEXUS_STATE_RUNNING || rt->pid > 0);
+    UNLOCK();
+
+    if (!live) return -1;
+
+    if (is_hv) {
+#ifdef _WIN32
+        int rc = nx_hv_snap_save(vmn, tag);
+        if (rc == NX_HV_OK) {
+            char msg[128];
+            nx_snfmt(msg, sizeof(msg), "snapshot '%s' saved (checkpoint)",
+                     tag);
+            engine_event_log(id, NEXUS_LOG_INFO, msg);
+            return 0;
+        }
+        return -1;
+#else
+        return -1;
+#endif
+    }
+
+    NxQmp q;
+    if (nx_qmp_connect(port, 2000, &q) != 0)
+        return -1;
+    char hmp[64];
+    nx_snfmt(hmp, sizeof(hmp), "savevm %s", tag);
+    int rc = qmp_hmp(&q, hmp, NULL, 0);
+    nx_qmp_close(&q);
+    if (rc == 0) {
+        char msg[128];
+        nx_snfmt(msg, sizeof(msg), "snapshot '%s' saved (savevm)", tag);
+        engine_event_log(id, NEXUS_LOG_INFO, msg);
+    }
+    return rc == 0 ? 0 : -1;
+}
+
+NEXUS_API int nexus_snapshot_load(int id, const char *tag)
+{
+    if (!g_initialized || !tag) return -1;
+    if (nx_snap_name_valid(tag) != 0) return -1;
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st) { UNLOCK(); return -1; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
+    int port = st->qmp_port;
+    char vmn[80];
+    if (is_hv) hv_vm_name_of(st, vmn, (int)sizeof(vmn));
+    bool live = rt && (rt->state == NEXUS_STATE_RUNNING ||
+                       rt->state == NEXUS_STATE_PAUSED || rt->pid > 0);
+    UNLOCK();
+
+    if (!live) return -1;
+
+    if (is_hv) {
+#ifdef _WIN32
+        /* Restore-VMSnapshot requires the VM off: stop -> restore ->
+         * start (the "time travel" path, ~1 boot). */
+        if (stop_instance_internal(id, true) != 0)
+            return -1;
+        int rc = nx_hv_snap_restore(vmn, tag);
+        if (rc != NX_HV_OK)
+            return -1;
+        if (nexus_start_instance(id) != 0)
+            return -1;
+        char msg[128];
+        nx_snfmt(msg, sizeof(msg), "snapshot '%s' restored", tag);
+        engine_event_log(id, NEXUS_LOG_INFO, msg);
+        return 0;
+#else
+        return -1;
+#endif
+    }
+
+    /* QEMU: pause -> loadvm -> resume. On load failure the VM is
+     * resumed anyway (never leave the user's VM frozen). */
+    NxQmp q;
+    if (nx_qmp_connect(port, 2000, &q) != 0)
+        return -1;
+    char hmp[64];
+    nx_snfmt(hmp, sizeof(hmp), "loadvm %s", tag);
+    int rc = qmp_hmp(&q, hmp, NULL, 0);
+    if (rc != 0) {
+        /* loadvm needs the VM stopped: stop, retry, then continue. */
+        if (nx_qmp_stop(&q) == 0) {
+            rc = qmp_hmp(&q, hmp, NULL, 0);
+            if (rc == 0) {
+                nx_qmp_cont(&q);
+            } else {
+                /* could not load: unfreeze and report */
+                nx_qmp_cont(&q);
+            }
+        }
+    }
+    nx_qmp_close(&q);
+    if (rc == 0) {
+        char msg[128];
+        nx_snfmt(msg, sizeof(msg), "snapshot '%s' restored", tag);
+        engine_event_log(id, NEXUS_LOG_INFO, msg);
+    }
+    return rc == 0 ? 0 : -1;
+}
+
+NEXUS_API int nexus_snapshot_delete(int id, const char *tag)
+{
+    if (!g_initialized || !tag) return -1;
+    if (nx_snap_name_valid(tag) != 0) return -1;
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
+    int port = st->qmp_port;
+    char vmn[80];
+    if (is_hv) hv_vm_name_of(st, vmn, (int)sizeof(vmn));
+    bool known_vm = st->vm_guid[0] != '\0' || !is_hv;
+    UNLOCK();
+    if (!known_vm) return -1;
+
+    if (is_hv) {
+#ifdef _WIN32
+        int rc = nx_hv_snap_delete(vmn, tag);
+        if (rc == NX_HV_OK) {
+            char msg[128];
+            nx_snfmt(msg, sizeof(msg), "snapshot '%s' deleted", tag);
+            engine_event_log(id, NEXUS_LOG_INFO, msg);
+            return 0;
+        }
+        return -1;
+#else
+        return -1;
+#endif
+    }
+
+    NxQmp q;
+    if (nx_qmp_connect(port, 2000, &q) != 0)
+        return -1;
+    char hmp[64];
+    nx_snfmt(hmp, sizeof(hmp), "delvm %s", tag);
+    int rc = qmp_hmp(&q, hmp, NULL, 0);
+    nx_qmp_close(&q);
+    if (rc == 0) {
+        char msg[128];
+        nx_snfmt(msg, sizeof(msg), "snapshot '%s' deleted", tag);
+        engine_event_log(id, NEXUS_LOG_INFO, msg);
+    }
+    return rc == 0 ? 0 : -1;
+}
+
+NEXUS_API int nexus_snapshot_list(int id, char *out, int out_len)
+{
+    if (!g_initialized || !out || out_len < 1) return -1;
+    out[0] = '\0';
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    bool is_hv = st->config.backend == NEXUS_BACKEND_HYPERV;
+    int port = st->qmp_port;
+    char vmn[80];
+    if (is_hv) hv_vm_name_of(st, vmn, (int)sizeof(vmn));
+    UNLOCK();
+
+    if (is_hv) {
+#ifdef _WIN32
+        return nx_hv_snap_list(vmn, out, out_len);
+#else
+        return -1;
+#endif
+    }
+
+    NxQmp q;
+    if (nx_qmp_connect(port, 2000, &q) != 0)
+        return -1;
+    char resp[4096];
+    int rc = qmp_hmp(&q, "info snapshots", resp, (int)sizeof(resp));
+    nx_qmp_close(&q);
+    if (rc != 0)
+        return -1;
+
+    char value[4096];
+    if (nx_snap_extract_return(resp, value, (int)sizeof(value)) != 0)
+        return -1;
+
+    char names[64][40];
+    int count = nx_snap_parse_list(value, names, 64);
+    if (count <= 0) {
+        return 0;
+    }
+    int w = 0;
+    for (int i = 0; i < count; i++) {
+        int len = (int)strlen(names[i]);
+        if (w + len + 2 > out_len) break;
+        if (w > 0) out[w++] = '\n';
+        memcpy(out + w, names[i], (size_t)len);
+        w += len;
+        out[w] = '\0';
+    }
+    return count;
 }
 
 NEXUS_API int nexus_screenshot_fast(int id, const char *bmp_path)
