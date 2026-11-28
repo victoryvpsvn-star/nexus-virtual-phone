@@ -1,12 +1,12 @@
 # Nexus Android Emulator
 
-![Version](https://img.shields.io/badge/version-3.0.0-3b82f6) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555) ![Language](https://img.shields.io/badge/language-C11-7c3aed) ![License](https://img.shields.io/badge/license-MIT-green)
+![Version](https://img.shields.io/badge/version-3.1.0-3b82f6) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555) ![Language](https://img.shields.io/badge/language-C11-7c3aed) ![License](https://img.shields.io/badge/license-MIT-green)
 
 An ultra-lightweight C-based manager for real Android virtual machines — **dual-backend: Hyper-V
 native on Windows (no QEMU download) or QEMU on Linux** — built for long-running, unattended
 ("treo") workloads with a watchdog, auto-restart backoff and anti-idle keep-alive.
 
-> **Giới thiệu nhanh (Tiếng Việt):** Nexus Android Emulator 3.0.0 chạy máy ảo Android **thật** trên
+> **Giới thiệu nhanh (Tiếng Việt):** Nexus Android Emulator 3.1.0 chạy máy ảo Android **thật** trên
 > hai backend: **Hyper-V native trên Windows — không cần tải QEMU** — hoặc **QEMU trên Linux** (và
 > Windows nếu bạn muốn). Chương trình quản lý (manager) viết bằng C chỉ vài trăm KB, dùng khoảng
 > 5–10 MB RAM khi rảnh. Nexus hỗ trợ **treo máy** (chạy game/app lâu dài không cần canh): watchdog
@@ -48,7 +48,8 @@ machine type, virtio devices and a qcow2 disk), installed from a real
 interfaces or the QEMU Machine Protocol (QMP), plus the Android Debug Bridge
 ([ADB](https://developer.android.com/tools/adb)).
 
-This is version 3.0.0 — the dual-backend release. Version 2.0.0 was a ground-up rewrite and
+This is version 3.1.0 — the dual-backend release, plus the v3.1 "Mượt" (smoothness) pass:
+input turbo, fast screenshots and VM tuning. Version 2.0.0 was a ground-up rewrite and
 rebrand of the old "Soul Android Emulator 1.0.0": the v1 release made marketing claims it could
 not back ("5x faster than BlueStacks", "70% less RAM", "100+ features") and shipped a launcher
 dressed up as an engine. v2 deleted that approach entirely: the manager is honest about what it
@@ -99,7 +100,7 @@ the QEMU backend (virgl) instead.
 
 ## v1 vs v2 — what was fake, what is real
 
-This table documents the 2.0.0 rewrite (still true in 3.0.0):
+This table documents the 2.0.0 rewrite (still true in 3.1.0):
 
 | Soul Android 1.0.0 (old) | Nexus Android Emulator 2.0.0+ (since v2) |
 |---|---|
@@ -117,6 +118,21 @@ This table documents the 2.0.0 rewrite (still true in 3.0.0):
   VHDX, fixed RAM (no ballooning), auto-checkpoints disabled, CPU weight/reserve tuned per profile
   (eco 50 / balanced 100 / performance 200, performance also reserves 10% CPU), static MAC per
   instance, `vmconnect.exe` console, and crash supervision via the `vmwp.exe` worker pid.
+- **Input turbo (v3.1)** — tap/swipe take the `sendevent` fast path: the whole gesture is
+  written to the guest's kernel evdev device in a single shell command (swipes interpolated at
+  ~60 Hz), cutting tap latency from ~400 ms to ~40–80 ms on common hardware (practical
+  estimate — measure with `time nexus tap <id> 500 500`). Default ON; `nexus turbo <id>
+  [on|off]`; automatic fallback to the classic `input` path after 3 consecutive failures. If a
+  game's anti-cheat flags "too perfect" input, turn it off.
+- **Fast screenshots & fast shell (v3.1)** — `nexus screenshot <id> --fast` captures the raw
+  framebuffer to a host-side BMP (no guest PNG encode, typically 2–4x faster) for monitoring
+  loops; PNG stays the default for compatibility. A persistent `adb shell` channel serves
+  input, macros and keep-alive with one spawn for N commands.
+- **Perf tuning (v3.1)** — Hyper-V tune v2 (legacy-compat processor mode off, VSS + Guest
+  Service Interface integration services off, DhcpGuard/RouterGuard off) and QEMU smoothness
+  flags (`hpet=off`, `-cpu max`, `virtio-rng-pci`, `aio=io_uring` auto-probe,
+  `cache=writeback` for the performance profile). Details in
+  [docs/PERF.vi.md](docs/PERF.vi.md).
 - **Treo stability suite** — watchdog thread supervises every running instance: crash detection,
   auto-restart with exponential backoff (30 s → 2 h, capped restart count), anti-idle keep-alive
   input on a configurable interval (10–3600 s, default 60 s), and daily scheduled restart at a
@@ -215,7 +231,7 @@ Full step-by-step instructions (Hyper-V enablement on Windows, WHPX/KVM for the 
 | Command | Description |
 |---|---|
 | `nexus help` | Show command help. |
-| `nexus version` | Print version (3.0.0) and build info. |
+| `nexus version` | Print version (3.1.0) and build info. |
 | `nexus doctor` | Environment diagnostics: ADB, acceleration (KVM/WHPX), QEMU tools for the qemu backend and the full Hyper-V report on Windows (module, hypervisor, admin, vmconnect, switch, edition). |
 | `nexus backend [qemu\|hyperv]` | Show the default backend for new instances, or set it (`nexus backend hyperv`). Existing instances keep their own persisted backend. |
 | `nexus hyperv status` | Deep Hyper-V environment report: module, hypervisor running, elevated token, vmconnect.exe path, virtual switch, Windows edition. |

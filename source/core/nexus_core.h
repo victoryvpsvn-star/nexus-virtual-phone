@@ -1,5 +1,5 @@
 /*
- * Nexus Android Emulator - Core Public API (v3.0.0)
+ * Nexus Android Emulator - Core Public API (v3.1.0)
  * Ultra-lightweight, high-stability Android emulator manager.
  * v3: dual backend - Hyper-V (native Windows hypervisor, no QEMU needed)
  *     or QEMU (Linux default / optional Windows fallback).
@@ -24,6 +24,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <time.h>
+#include "input_turbo.h"   /* NxTurboInfo in NexusInstanceInfo (v3.1) */
 
 #ifdef _WIN32
     #ifdef NEXUS_SHARED_BUILD
@@ -45,9 +46,9 @@
 /* ------------------------------------------------------------------ */
 
 #define NEXUS_VERSION_MAJOR 3
-#define NEXUS_VERSION_MINOR 0
+#define NEXUS_VERSION_MINOR 1
 #define NEXUS_VERSION_PATCH 0
-#define NEXUS_VERSION_STRING "3.0.0"
+#define NEXUS_VERSION_STRING "3.1.0"
 #define NEXUS_APP_NAME       "Nexus Android Emulator"
 #define NEXUS_APP_SLUG       "nexus"
 
@@ -132,6 +133,7 @@ typedef struct {
     bool     auto_restart;               /* restart on crash (backoff)   */
     bool     keep_alive;                 /* anti-idle input              */
     bool     low_priority;               /* background priority          */
+    bool     input_turbo;                /* v3.1: sendevent fast input   */
 
     /* Hyper-V: manual ADB endpoint override ("192.168.77.50"). Empty =
      * auto-discover the guest IP by MAC. Ignored by the QEMU backend. */
@@ -160,6 +162,12 @@ typedef struct {
     /* Hyper-V runtime extras (v3) */
     char                 vm_guid[48];    /* Hyper-V VMId, "" if none/QEMU*/
     char                 guest_ip[64];   /* last known guest IP (NAT)    */
+
+    /* v3.1 turbo probe cache (persisted; refreshed after each start).
+     * turbo_dev "" = not probed yet. See input_turbo.h. */
+    char                 turbo_dev[NX_TURBO_DEV_MAX];
+    int                  turbo_max_x, turbo_max_y;
+    int                  screen_w, screen_h;
 
     /* live metrics (updated by watchdog) */
     double               cpu_usage;      /* percent of one core*100 avg  */
@@ -263,6 +271,7 @@ NEXUS_API int nexus_image_install_boot(int id);   /* next start = ISO install */
 /* ------------------------------------------------------------------ */
 
 NEXUS_API int nexus_screenshot(int id, const char *png_path);   /* QMP screendump */
+NEXUS_API int nexus_screenshot_fast(int id, const char *bmp_path); /* v3.1: raw screencap -> BMP (2-4x faster) */
 NEXUS_API int nexus_adb_command(int id, const char *args, char *out, int out_len);
 NEXUS_API int nexus_install_apk(int id, const char *apk_path);
 NEXUS_API int nexus_uninstall_app(int id, const char *package);
@@ -273,6 +282,13 @@ NEXUS_API int nexus_input_swipe(int id, int x1, int y1, int x2, int y2, int dur_
 NEXUS_API int nexus_input_key(int id, int keycode);
 NEXUS_API int nexus_input_text(int id, const char *text);
 NEXUS_API int nexus_set_location(int id, double lat, double lon);
+
+/* v3.1 input turbo (sendevent fast path; see input_turbo.h). Persisted
+ * per instance. Default ON for instances CREATED on v3.1+ (the engine
+ * sets it in nexus_create_instance); instances loaded from older store
+ * files stay OFF until "nexus turbo <id> on". */
+NEXUS_API int nexus_set_turbo(int id, int enabled);   /* 1 on / 0 off    */
+NEXUS_API int nexus_get_turbo(int id);                /* 1/0, -1 unknown */
 
 /* ------------------------------------------------------------------ */
 /* Macros (record/playback with real timing)                           */

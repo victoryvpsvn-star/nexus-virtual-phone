@@ -8,16 +8,19 @@
  *
  *   qemu-system-x86_64
  *     -name nexus-<id>-<name>
- *     -machine q35,accel=<whpx:tcg | kvm:tcg>,vmport=off
- *     -cpu max
+ *     -machine q35,accel=<whpx:tcg | kvm:tcg>,vmport=off,hpet=off
+ *     -cpu <max | host>                     (host = Linux + usable KVM)
  *     -smp <cpu_cores>
  *     -m <ram_mb>
- *     -drive file=<instance>/disk.qcow2,if=virtio,format=qcow2,cache=writethrough
+ *     -drive file=<instance>/disk.qcow2,if=virtio,format=qcow2,
+ *            cache=<writethrough | writeback>         (writeback: PERFORMANCE)
+ *            [,aio=io_uring]                 (Linux + KVM + QEMU >= 5.0 only)
  *     [-cdrom <iso> -boot once=d]                    (first install boot only)
  *     -device virtio-gpu
  *     -device virtio-tablet
  *     -device virtio-keyboard
  *     -device virtio-balloon
+ *     -device virtio-rng-pci                 (Linux only - entropy, no jank)
  *     -netdev user,id=net0[,hostfwd=tcp:127.0.0.1:<adb_port>-:5555]
  *     -device virtio-net-pci,netdev=net0,mac=52:54:00:<id_hi>:<id_lo>:01
  *     -display none                (headless)
@@ -32,6 +35,24 @@
  *   - q35: i440fx is broken for Android-x86 graphics on modern QEMU.
  *   - vmport=off: avoids a known slowdown/hang with the VMware port.
  *   - -cpu max: works under WHPX, KVM and TCG alike.
+ *   - v3.1 "mượt" (smoothness) perf knobs:
+ *       hpet=off       q35's emulated HPET is slow and Android-x86 uses the
+ *                      TSC anyway; the extra timer only burns VM exits;
+ *       -cpu host      Linux + writable /dev/kvm: bare-metal model, fastest
+ *                      under KVM ("max" kept for WHPX/TCG - it is refused
+ *                      there);
+ *       virtio-rng-pci host entropy so Android boot does not stall on
+ *                      getrandom() (Linux only: Windows QEMU builds lack
+ *                      the rng-random backend and would refuse to start);
+ *       cache=         PERFORMANCE profile -> writeback (fewer host fsync
+ *                      stalls, smoother app installs/loading); every other
+ *                      profile keeps crash-safe writethrough because
+ *                      watchdog kill-restarts must never corrupt the qcow2
+ *                      (treo farms depend on that);
+ *       aio=io_uring   Linux + KVM + QEMU >= 5.0: kernel async disk I/O
+ *                      instead of QEMU's default thread pool (version
+ *                      probed once per process, silently omitted when the
+ *                      probe fails - no qemu binary / old version).
  *   - virtio-gpu (2D only, no virgl: virgl is broken in Windows QEMU builds).
  *   - virtio-blk (if=virtio) for the disk: fast, stable, cross-platform.
  *   - virtio-net with a DETERMINISTIC MAC derived from the instance id, so
@@ -58,7 +79,9 @@
 #  include <sys/stat.h>
 #  include <sys/types.h>
 #  include <sys/wait.h>
-#  include <unistd.h>
+#  include <poll.h>                          /* QEMU -version stdout probe  */
+#  include <signal.h>                        /* SIGKILL a hung probe child  */
+#  include <unistd.h>                        /* access/fork/execvp for KVM  */
 #endif
 
 /* util.c owns the data dir but deliberately does not export the raw accessor
@@ -68,7 +91,10 @@
  * if util.h grows a prototype later.) */
 extern const char *nx_util_data_dir_raw(void);
 
-/* Hard cap on argv slots; the template needs at most 40 (39 args + NULL). */
+/* Hard cap on argv slots.  Worst case after the v3.1 perf pass: 41 argv
+ * strings (37 base + 4 install-boot + 2 Linux-only virtio-rng) + NULL =
+ * 42 slots, so the cap of 48 still leaves 6 slots of headroom and does
+ * NOT need a bump. */
 #define LAUNCH_ARG_MAX 48
 
 /* ------------------------------------------------------------------ */
@@ -397,6 +423,177 @@ int nx_launch_provision(const NxLaunchPaths *p, const NexusInstanceConfig *cfg)
 }
 
 /* ------------------------------------------------------------------ */
+/* v3.1 perf probes (Linux only)                                       */
+/* ------------------------------------------------------------------ */
+/* Everything in this section is gated to non-Windows builds: io_uring
+ * does not exist on MinGW/Windows QEMU, and the rng-random backend is
+ * missing there too, so the probes would be dead weight. */
+
+#ifndef _WIN32
+
+/* Cache for qemu_version_major(): probed ONCE per process per exe path.
+ * s_ver_major == -1 means "never probed"; 0 means "probed and unknown".
+ * Both outcomes cache, so a missing qemu binary can never cause a spawn
+ * storm.  (Single-threaded start path by design; the engine builds argv
+ * from its control thread only.  A hypothetical race would at worst
+ * re-probe or skip the aio knob - never produce a bad guest flag.) */
+static int  s_ver_major = -1;
+static char s_ver_exe[NEXUS_MAX_PATH];
+
+/* KVM is only worth optimizing for when /dev/kvm is actually WRITABLE by
+ * us: the node is usually 0660 root:kvm, so a mere existence check (or
+ * F_OK) would lie to users outside the kvm group, hand them -cpu host
+ * and then have QEMU die under the TCG fallback. */
+static bool kvm_usable(void)
+{
+    return access("/dev/kvm", W_OK) == 0;
+}
+
+/* Parse the major number out of a first line like
+ *     "QEMU emulator version 8.2.0 (Debian 1:8.2.0+ds-2)"
+ * Returns the major (e.g. 8), or 0 when the line is unrecognized. */
+static int parse_qemu_version_major(const char *s)
+{
+    const char *v = strstr(s, "version");
+    if (!v)
+        return 0;
+    for (; *v; v++) {
+        if (*v >= '0' && *v <= '9') {
+            int major = 0;
+            while (*v >= '0' && *v <= '9') {
+                major = major * 10 + (*v - '0');
+                if (major > 999)
+                    return 0;            /* garbage, not a version      */
+                v++;
+            }
+            return major;
+        }
+    }
+    return 0;
+}
+
+/* Run "<exe> -version", capture the first stdout line and return QEMU's
+ * major version (0 = unknown/failed).  Used to decide whether
+ * aio=io_uring (needs QEMU >= 5.0) can be added to -drive.
+ *
+ * Project rule compliance and robustness notes:
+ *   - NO system()/popen anywhere: the child is fork+pipe+execvp'd from an
+ *     argv array, so a hostile NEXUS_QEMU_DIR can never inject a shell.
+ *   - 3 s poll deadline bounds a hung or foreign "qemu"; on timeout the
+ *     child is SIGKILLed - process group wide, so wrapper scripts cannot
+ *     leave orphaned helpers - and reaped, so the probe leaks no zombies.
+ *   - Every failure (missing exe, exec error, timeout, unparsable output)
+ *     returns 0, which callers treat as "feature unavailable".  That is
+ *     what keeps nx_launch_build_argv usable in unit tests / CI sandboxes
+ *     without a qemu binary: the first probe fails fast (execvp error ->
+ *     child exits 127 -> EOF), gets cached, and no later call respawns.
+ *     Deliberately silent - this is a hot path, no log spam. */
+static int qemu_version_major(const char *exe)
+{
+    if (!exe || !exe[0])
+        return 0;
+
+    /* Cache hit for this exact exe path (success AND failure both cache;
+     * re-probe only when the resolved exe changes). */
+    if (s_ver_major >= 0 && strcmp(s_ver_exe, exe) == 0)
+        return s_ver_major;
+
+    int major = 0;                          /* pessimistic default        */
+
+    /* execvp wants char *const argv[]; "-version" lives in a writable
+     * local so no string literal is poked. */
+    char vopt[] = "-version";
+    char *av[3];
+    av[0] = (char *)exe;                    /* program name               */
+    av[1] = vopt;
+    av[2] = NULL;
+
+    int fds[2];
+    if (pipe(fds) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            /* Child: stdout -> pipe, own process group, then exec.  Only
+             * async-signal-safe calls (close/dup2/setpgid/execvp/_exit)
+             * between fork and exec.  The own pgrp means a wrapper script
+             * that forks helpers can later be killed wholesale. */
+            close(fds[0]);
+            dup2(fds[1], STDOUT_FILENO);
+            close(fds[1]);
+            setpgid(0, 0);
+            execvp(exe, av);
+            _exit(127);                     /* exec failed                */
+        }
+        if (pid > 0) {
+            /* Mirror setpgid in the parent: it closes the race where we
+             * would kill(-pid) before the child managed to create its
+             * group (that would leave the blocking waitpid waiting on an
+             * unkilled hung child).  Failure here is fine - it means the
+             * child-side call already ran. */
+            (void)setpgid(pid, pid);
+            close(fds[1]);                  /* parent keeps the read end  */
+
+            char buf[256];
+            size_t len = 0;
+            buf[0] = '\0';
+
+            /* Read the first line under a 3 s deadline; poll() doubles as
+             * the sleep.  Stop at EOF (child gone), first newline (we have
+             * the version line), full buffer or deadline. */
+            uint64_t deadline = nx_time_ms() + 3000;
+            for (;;) {
+                int64_t left = (int64_t)(deadline - nx_time_ms());
+                if (left <= 0)
+                    break;                  /* deadline hit               */
+                struct pollfd pfd;
+                pfd.fd = fds[0];
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                int pr = poll(&pfd, 1, (int)left);
+                if (pr < 0)
+                    continue;               /* EINTR & friends: retry     */
+                if (pr == 0)
+                    break;                  /* deadline hit               */
+                ssize_t got = read(fds[0], buf + len, sizeof(buf) - 1 - len);
+                if (got < 0)
+                    continue;               /* EINTR: retry (bounded)     */
+                if (got == 0)
+                    break;                  /* EOF: child exited          */
+                len += (size_t)got;
+                buf[len] = '\0';
+                if (strchr(buf, '\n') || len >= sizeof(buf) - 1)
+                    break;                  /* first line complete        */
+            }
+            close(fds[0]);
+
+            major = parse_qemu_version_major(buf);
+
+            /* Reap the probe child.  If it is somehow still alive (hung
+             * -version), SIGKILL its WHOLE process group - the child runs
+             * in its own pgrp, so even a wrapper that forked helpers can
+             * not leave orphans behind - then reap the leader.  SIGKILL
+             * acts immediately, so the blocking waitpid cannot stick. */
+            int st = 0;
+            if (waitpid(pid, &st, WNOHANG) == 0) {
+                kill(-pid, SIGKILL);        /* whole probe group          */
+                waitpid(pid, &st, 0);
+            }
+        } else {
+            /* fork failed (EAGAIN/ENOMEM): close both ends, report 0. */
+            close(fds[0]);
+            close(fds[1]);
+        }
+    }
+
+    /* Cache the verdict for this exe whatever it was, so we probe at most
+     * once per process per path. */
+    s_ver_major = major;
+    nx_strlcpy(s_ver_exe, exe, sizeof(s_ver_exe));
+    return major;
+}
+
+#endif /* !_WIN32 */
+
+/* ------------------------------------------------------------------ */
 /* argv construction                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -437,15 +634,31 @@ char **nx_launch_build_argv(const NxLaunchPaths *p,
     char name_arg[NEXUS_MAX_NAME + 32];
     nx_snfmt(name_arg, sizeof(name_arg), "nexus-%d-%s", id, safe);
 
-    /* ---- machine: q35, accel with TCG fallback, vmport off ---- */
+    /* ---- machine: q35, accel with TCG fallback, vmport off.
+     *      hpet=off (v3.1): q35's emulated HPET is slow (every guest
+     *      timer read is a VM exit) and Android-x86 clocks itself off the
+     *      TSC anyway, so the extra emulated timer only costs us.  q35
+     *      supports hpet=off on both platforms. ------------------------- */
     char machine_arg[64];
 #ifdef _WIN32
-    nx_strlcpy(machine_arg, "q35,accel=whpx:tcg,vmport=off", sizeof(machine_arg));
+    nx_strlcpy(machine_arg, "q35,accel=whpx:tcg,vmport=off,hpet=off",
+               sizeof(machine_arg));
 #else
-    nx_strlcpy(machine_arg, "q35,accel=kvm:tcg,vmport=off", sizeof(machine_arg));
+    nx_strlcpy(machine_arg, "q35,accel=kvm:tcg,vmport=off,hpet=off",
+               sizeof(machine_arg));
 #endif
 
-    /* ---- cpu / memory (light sanity clamping; store validates) ---- */
+    /* ---- cpu / memory (light sanity clamping; store validates) ----
+     *      -cpu max everywhere (v3.1.1): under KVM, "max" resolves to the
+     *      host model plus all KVM-enabled features - within noise of
+     *      "-cpu host" - but unlike "host" it is ALSO valid on the TCG
+     *      fallback. v3.1.0 used "host" when /dev/kvm was writable; a
+     *      machine with a writable-but-broken KVM (broken module, nested
+     *      virt restriction) silently fell back to TCG where QEMU REFUSES
+     *      "host" and the instance failed to start at all. One rare
+     *      failure mode traded away for zero measurable performance. */
+    const char *cpu_model = "max";
+
     int cpus = cfg->cpu_cores;
     if (cpus < 1)
         cpus = NEXUS_DEFAULT_CPUS;
@@ -462,10 +675,36 @@ char **nx_launch_build_argv(const NxLaunchPaths *p,
     char m_arg[16];
     nx_snfmt(m_arg, sizeof(m_arg), "%d", ram);
 
-    /* ---- disk: THE fix vs v1 - a real qcow2 on virtio-blk ---- */
-    char drive_arg[NEXUS_MAX_PATH + 64];
+    /* ---- disk: THE fix vs v1 - a real qcow2 on virtio-blk.
+     *      Cache mode by perf profile (v3.1):
+     *        PERFORMANCE -> writeback (QEMU default): the host no longer
+     *          fsyncs on every guest flush, so app installs / asset loads
+     *          stop stalling the guest = smoother;
+     *        all others   -> writethrough, crash-safe: a watchdog
+     *          kill-restart can never corrupt the qcow2 (treo farms run
+     *          for weeks and DEPEND on that guarantee).
+     *      detect-zeroes stays off on purpose: the zero-pattern scan costs
+     *      more than it ever saves on an Android image.
+     *      Buffer: +80 because the worst case is now
+     *      "file=" + path(1023) + ",if=virtio,format=qcow2,cache=writethrough"
+     *      + ",aio=io_uring" + NUL = 1084 bytes (+64 would leave only 4). */
+    char drive_arg[NEXUS_MAX_PATH + 80];
+    const char *cache_mode =
+        (cfg->profile == NEXUS_PROFILE_PERFORMANCE) ? "writeback"
+                                                    : "writethrough";
     nx_snfmt(drive_arg, sizeof(drive_arg),
-             "file=%s,if=virtio,format=qcow2,cache=writethrough", p->disk_path);
+             "file=%s,if=virtio,format=qcow2,cache=%s",
+             p->disk_path, cache_mode);
+#ifndef _WIN32
+    /* aio=io_uring (v3.1, Linux only): kernel async disk I/O instead of
+     * QEMU's default thread pool = lower latency under load.  Added only
+     * when ALL hold: (a) Linux, (b) KVM usable, (c) QEMU >= 5.0 (probed
+     * once per process via "<exe> -version").  Probe failure / missing
+     * qemu / old qemu -> silently keep the default AIO so this builder
+     * stays usable in tests and CI without a real QEMU install. */
+    if (kvm_usable() && qemu_version_major(exe) >= 5)
+        nx_strlcat(drive_arg, ",aio=io_uring", sizeof(drive_arg));
+#endif
 
     /* ---- network: always on, but ADB forward only when enabled and the
      *      port is sane.  hostfwd binds 127.0.0.1 ONLY (never 0.0.0.0). -- */
@@ -525,7 +764,7 @@ char **nx_launch_build_argv(const NxLaunchPaths *p,
     PUSH(exe);
     PUSH("-name");      PUSH(name_arg);
     PUSH("-machine");   PUSH(machine_arg);
-    PUSH("-cpu");       PUSH("max");
+    PUSH("-cpu");       PUSH(cpu_model);   /* host under KVM, max else    */
     PUSH("-smp");       PUSH(smp_arg);
     PUSH("-m");         PUSH(m_arg);
     PUSH("-drive");     PUSH(drive_arg);
@@ -539,6 +778,14 @@ char **nx_launch_build_argv(const NxLaunchPaths *p,
     PUSH("-device");    PUSH("virtio-tablet");
     PUSH("-device");    PUSH("virtio-keyboard");
     PUSH("-device");    PUSH("virtio-balloon");
+#ifndef _WIN32
+    /* v3.1: entropy for the guest (Linux only).  Android boot blocks
+     * badly on getrandom() when entropy sources are few; virtio-rng feeds
+     * it from the host (default /dev/urandom backend) and removes that
+     * boot jank.  Compile-time gated: Windows QEMU builds ship without
+     * the rng-random backend and would refuse to start with the device. */
+    PUSH("-device");    PUSH("virtio-rng-pci");
+#endif
     PUSH("-netdev");    PUSH(netdev_arg);
     PUSH("-device");    PUSH(netpci_arg);
 

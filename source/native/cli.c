@@ -15,6 +15,11 @@
  * backend, hyperv, console, iso-eject, adb-rescan; 'create' grows
  * --backend/--adb-ip; list/info/doctor report the backend in use.
  *
+ * v3.1 (smoothness) surfaces: 'screenshot --fast' (raw BMP capture via
+ * nexus_screenshot_fast, 2-4x faster than the PNG path) and
+ * 'turbo <id> [on|off]' (sendevent fast input, ~10x faster taps; the
+ * status view shows the probed evdev device and coordinate bounds).
+ *
  * Entry point (exported for the whole program):
  *
  *     extern int cli_main(int argc, char **argv);   <- declare like this
@@ -519,7 +524,7 @@ static const HelpRow HELP_BACKEND[] = {
 };
 
 static const HelpRow HELP_CTRL[] = {
-    { "screenshot <id> [out.png]",       "Capture the screen to PNG (default: nexus_screenshot_<id>_<time>.png)" },
+    { "screenshot <id> [--fast] [out]",  "Capture the screen: PNG, or BMP with --fast (2-4x faster, no PNG encode)" },
     { "adb <id> <args...>",              "Run an adb command against the instance" },
     { "install <id> <apk>",              "Install an APK through ADB" },
     { "uninstall <id> <package>",        "Uninstall an app by package name" },
@@ -527,6 +532,7 @@ static const HelpRow HELP_CTRL[] = {
     { "swipe <id> x1 y1 x2 y2 [dur_ms]", "Swipe gesture (duration default 300 ms)" },
     { "key <id> <keycode>",              "Send an Android key event (4 = BACK, 3 = HOME)" },
     { "text <id> <text>",                "Type text into the focused field" },
+    { "turbo <id> [on|off]",             "Show or toggle turbo input (sendevent, ~10x faster taps)" },
     { "location <id> <lat> <lng>",       "Set GPS location (may be unsupported by the engine)" },
 };
 
@@ -630,6 +636,7 @@ static void print_usage_full(void)
     printf("  nexus tap 1 500 800\n");
     printf("  nexus swipe 1 100 100 400 400 300\n");
     printf("  nexus text 1 \"hello world\"\n");
+    printf("  nexus turbo 1 on\n");
     printf("  nexus screenshot 1\n");
     printf("  nexus macro record 1 login\n");
     printf("  nexus macro stop 1 login\n");
@@ -1837,6 +1844,7 @@ static int cmd_adb_rescan(int nargs, char **args)
 static int cmd_screenshot(int nargs, char **args)
 {
     int id = -1;
+    bool fast = false;
     const char *out = NULL;
     long v;
     char ts[32], stamp[32], fname[128];
@@ -1845,11 +1853,15 @@ static int cmd_screenshot(int nargs, char **args)
     NexusInstanceInfo inf;
 
     if (nargs < 1)
-        return usage_err("usage: nexus screenshot <id> [out.png]", VI_MISSING);
+        return usage_err("usage: nexus screenshot <id> [--fast] [out]", VI_MISSING);
 
     for (int i = 0; i < nargs; i++) {
         const char *a = args[i];
         if (a[0] == '-' && a[1] != '\0') {
+            if (strcmp(a, "--fast") == 0) {
+                fast = true;    /* v3.1: BMP via nexus_screenshot_fast */
+                continue;
+            }
             char en[160];
             snprintf(en, sizeof(en), "nexus screenshot: unknown option '%s'", a);
             return usage_err(en, VI_USAGE);
@@ -1861,23 +1873,24 @@ static int cmd_screenshot(int nargs, char **args)
         } else if (out == NULL) {
             out = a;
         } else {
-            return usage_err("nexus screenshot: too many arguments (usage: nexus screenshot <id> [out.png])", VI_USAGE);
+            return usage_err("nexus screenshot: too many arguments (usage: nexus screenshot <id> [--fast] [out])", VI_USAGE);
         }
     }
     if (id < 1)
-        return usage_err("usage: nexus screenshot <id> [out.png]", VI_MISSING);
+        return usage_err("usage: nexus screenshot <id> [--fast] [out]", VI_MISSING);
 
     if (require_info(id, &inf) != 0)
         return CLI_EXIT_ERROR;
 
     if (out == NULL) {
-        /* default: <cwd>/nexus_screenshot_<id>_<timestamp>.png
-         * The timestamp has second resolution, so rapid captures inside
-         * the same second would all write the SAME file and silently
-         * overwrite each other - bump a _2/_3/... suffix when the name
-         * is already taken (only for the generated default name; a
-         * user-supplied path is the user's explicit choice). */
+        /* default: <cwd>/nexus_screenshot_<id>_<timestamp>.png, or .bmp
+         * with --fast. The timestamp has second resolution, so rapid
+         * captures inside the same second would all write the SAME file
+         * and silently overwrite each other - bump a _2/_3/... suffix
+         * when the name is already taken (only for the generated default
+         * name; a user-supplied path is the user's explicit choice). */
         int k = 0, seq = 1;
+        const char *ext = fast ? ".bmp" : ".png";
         nx_time_now_str(ts, sizeof(ts));
         for (const char *p = ts; *p && k < 15; p++)
             if (isdigit((unsigned char)*p)) stamp[k++] = *p;
@@ -1885,9 +1898,9 @@ static int cmd_screenshot(int nargs, char **args)
         cwd = CLI_GETCWD(dirbuf, (int)sizeof(dirbuf));
         do {
             if (seq == 1)
-                snprintf(fname, sizeof(fname), "nexus_screenshot_%d_%s.png", id, stamp);
+                snprintf(fname, sizeof(fname), "nexus_screenshot_%d_%s%s", id, stamp, ext);
             else
-                snprintf(fname, sizeof(fname), "nexus_screenshot_%d_%s_%d.png", id, stamp, seq);
+                snprintf(fname, sizeof(fname), "nexus_screenshot_%d_%s_%d%s", id, stamp, seq, ext);
             if (cwd && dirbuf[0])
                 nx_path_join(path, sizeof(path), dirbuf, fname);
             else
@@ -1900,17 +1913,27 @@ static int cmd_screenshot(int nargs, char **args)
     printf("Requesting screenshot from instance %d ...\n", id);
     fflush(stdout);
 
-    if (nexus_screenshot(id, out) != 0)
-        return fail_engine(id, "screenshot request failed", VI_SHOT);
+    if (fast) {
+        /* v3.1 fast path: raw screencap pulled over ADB and repacked into
+         * a BMP on the host - no guest PNG encode, 2-4x faster. */
+        if (nexus_screenshot_fast(id, out) != 0)
+            return fail_engine(id, "screenshot request failed", VI_SHOT);
+    } else {
+        if (nexus_screenshot(id, out) != 0)
+            return fail_engine(id, "screenshot request failed", VI_SHOT);
+    }
 
-    /* The engine returns after issuing the QMP screendump; the PNG file is
-     * written asynchronously by QEMU. Poll for the file for up to 5 s. */
+    /* The engine returns after issuing the capture; the PNG file is
+     * written asynchronously by QEMU (the fast BMP path is usually on
+     * disk before the call returns). Poll for the file for up to 5 s. */
     for (int i = 0; i < 50; i++) {
-        cli_sleep_ms(100);
         if (nx_file_exists(out)) {
             printf("Screenshot saved: %s\n", out);
+            if (fast)
+                printf("  (fast mode: BMP, no PNG encode)\n");
             return CLI_EXIT_OK;
         }
+        cli_sleep_ms(100);
     }
     fflush(stdout);
     {
@@ -2105,6 +2128,74 @@ static int cmd_text(int nargs, char **args)
         return fail_engine((int)id, "text injection failed", VI_INPUT);
 
     printf("Text sent to instance %d (%d chars)\n", (int)id, tlen);
+    return CLI_EXIT_OK;
+}
+
+/* v3.1: turbo input (sendevent fast path). 'nexus turbo <id>' shows the
+ * current state plus the probed evdev device; 'on|off' toggles it. Off
+ * falls back to the classic 'adb shell input' path: slower, but works
+ * on every guest. */
+static int cmd_turbo(int nargs, char **args)
+{
+    int id = -1;
+    bool on = false;
+    bool have_on = false;
+    long v;
+    NexusInstanceInfo inf;
+
+    if (nargs < 1)
+        return usage_err("usage: nexus turbo <id> [on|off]", VI_MISSING);
+
+    for (int i = 0; i < nargs; i++) {
+        const char *a = args[i];
+        if (a[0] == '-' && a[1] != '\0' && i > 0) {
+            char en[160];
+            snprintf(en, sizeof(en), "nexus turbo: unknown option '%s'", a);
+            return usage_err(en, VI_USAGE);
+        }
+        if (i == 0) {
+            if (!parse_long_arg(a, &v) || v < 1 || v > CLI_MAX_ID)
+                return usage_err("nexus turbo: <id> must be a positive integer", VI_NUMBER);
+            id = (int)v;
+        } else if (!have_on) {
+            if (ci_eq(a, "on"))       { on = true;  have_on = true; }
+            else if (ci_eq(a, "off")) { on = false; have_on = true; }
+            else return usage_err("nexus turbo: expected 'on' or 'off'", VI_USAGE);
+        } else {
+            return usage_err("nexus turbo: too many arguments (usage: nexus turbo <id> [on|off])", VI_USAGE);
+        }
+    }
+    if (id < 1)
+        return usage_err("usage: nexus turbo <id> [on|off]", VI_MISSING);
+
+    if (require_info(id, &inf) != 0)
+        return CLI_EXIT_ERROR;
+
+    if (have_on) {
+        if (nexus_set_turbo(id, on ? 1 : 0) != 0)
+            return fail_engine(id, "toggling turbo input failed", VI_ENGINE);
+        if (on)
+            printf("Turbo input ENABLED on instance %d '%s' (sendevent fast path, ~10x faster taps)\n",
+                   id, inf.config.name);
+        else
+            printf("Turbo input DISABLED on instance %d '%s' (falls back to classic 'adb shell "
+                   "input'; slower but maximum compatibility)\n", id, inf.config.name);
+        return CLI_EXIT_OK;
+    }
+
+    /* no on/off argument: show the current status */
+    {
+        int turbo = nexus_get_turbo(id);
+        if (turbo != 0 && turbo != 1)
+            turbo = inf.config.input_turbo ? 1 : 0;  /* engine unsure -> persisted config */
+        printf("Turbo input: %s (sendevent fast path)\n", turbo ? "ON" : "OFF");
+        if (inf.turbo_dev[0])
+            printf("Device: %s (max %dx%d, screen %dx%d)\n",
+                   inf.turbo_dev, inf.turbo_max_x, inf.turbo_max_y,
+                   inf.screen_w, inf.screen_h);
+        else
+            printf("Device: not probed yet (probes automatically on first input after start)\n");
+    }
     return CLI_EXIT_OK;
 }
 
@@ -2557,6 +2648,7 @@ int cli_main(int argc, char **argv)
     else if (strcmp(cmd, "swipe") == 0)         rc = cmd_swipe(n, a);
     else if (strcmp(cmd, "key") == 0)           rc = cmd_key(n, a);
     else if (strcmp(cmd, "text") == 0)          rc = cmd_text(n, a);
+    else if (strcmp(cmd, "turbo") == 0)         rc = cmd_turbo(n, a);
     else if (strcmp(cmd, "location") == 0)      rc = cmd_location(n, a);
     else if (strcmp(cmd, "macro") == 0)         rc = cmd_macro(n, a);
     else if (strcmp(cmd, "image") == 0)         rc = cmd_image(n, a);

@@ -1181,7 +1181,14 @@ int nx_hv_vm_tune(const char *vm_name, int cpu, int ram_mb,
         default:                        weight = 100; reserve = 0;  break;
     }
 
-    char script[NEXUS_MAX_PATH + 512];
+    /* Script budget: 8 escaped VM-name literals (contract worst case is
+     * a 79-char name -> 81 bytes per literal; a pathological all-quotes
+     * name doubles to 160 each = 1280) plus ~760 bytes of fixed cmdlet
+     * text => 2043 chars measured worst case.  The old NEXUS_MAX_PATH
+     * + 512 (1536) did NOT fit the v3.1 additions, hence +1024 (2048).
+     * hv_cat()/hv_cat_lit() still fail clean (NX_HV_ERR) if a caller
+     * exceeds the budget, and hv_ps() enforces HV_ARG_MAX (4096). */
+    char script[NEXUS_MAX_PATH + 1024];
     int o = 0;
     if (hv_cat(script, sizeof(script), &o,
                "$ErrorActionPreference='SilentlyContinue';"
@@ -1199,13 +1206,19 @@ int nx_hv_vm_tune(const char *vm_name, int cpu, int ram_mb,
                "try{Set-VMProcessor -VMName ") != 0) return NX_HV_ERR;
     if (hv_cat_lit(script, sizeof(script), &o, vm_name) != 0)
         return NX_HV_ERR;
-    char nums[96];
+    /* 128, not 96: the formatted processor clause is 103-104 chars for
+     * every profile (" -Count .. -Reserve .. -Maximum 100
+     * -RelativeWeight .. -CompatibilityForMigrationEnabled $false}catch{}").
+     * The old 96-byte buffer silently truncated the trailing catch{},
+     * leaving an unbalanced try{} - a PowerShell PARSE error that killed
+     * the whole tune script.  Same reasoning for vids below. */
+    char nums[128];
     nx_snfmt(nums, (int)sizeof(nums),
              " -Count %d -Reserve %d -Maximum 100 -RelativeWeight %d "
              "-CompatibilityForMigrationEnabled $false}catch{}",
              cpu > 0 ? cpu : 2, reserve, weight);
     if (hv_cat(script, sizeof(script), &o, nums) != 0) return NX_HV_ERR;
-    char vids[96];
+    char vids[128];
     nx_snfmt(vids, (int)sizeof(vids),
              ";try{Set-VMVideo -VMName ");
     if (hv_cat(script, sizeof(script), &o, vids) != 0) return NX_HV_ERR;
@@ -1213,10 +1226,58 @@ int nx_hv_vm_tune(const char *vm_name, int cpu, int ram_mb,
         return NX_HV_ERR;
     nx_snfmt(vids, (int)sizeof(vids),
              " -HorizontalResolution %d -VerticalResolution %d "
-             "-ResolutionType Single}catch{};"
-             "'HVRES|OK|tuned'",
+             "-ResolutionType Single}catch{}",
              width > 0 ? width : 1280, height > 0 ? height : 720);
     if (hv_cat(script, sizeof(script), &o, vids) != 0) return NX_HV_ERR;
+
+    /* v3.1 smoothness additions, appended after the v3.0 tuning so the
+     * SAME script upgrades an existing v3.0 VM: the engine re-tunes a
+     * pre-existing VM on every start (emulation_engine.c calls
+     * nx_hv_vm_tune() before Start-VM) and nx_hv_vm_create() calls it
+     * right after New-VM, so both fresh and upgraded VMs get these. */
+
+    /* Legacy-OS compatibility mode forces slow APIC/timer hypervisor
+     * paths; a modern Android-x86 kernel wants the fast path, so it is
+     * explicitly OFF. */
+    if (hv_cat(script, sizeof(script), &o,
+               ";try{Set-VMProcessor -VMName ") != 0) return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, vm_name) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o,
+               " -CompatibilityForOlderOperatingSystemsEnabled "
+               "$false}catch{}") != 0) return NX_HV_ERR;
+
+    /* Unneeded integration services run pointless vmic* guest agents
+     * for a Linux/Android guest; VSS snapshots and the file-copy guest
+     * service are pure overhead.  Heartbeat, Key-Value Pair, Shutdown
+     * and Time Synchronization stay ENABLED - the watchdog, metadata
+     * and clean-stop paths depend on them.  (Disable-VMIntegrationService
+     * exists since Server 2012 / Windows 8.) */
+    if (hv_cat(script, sizeof(script), &o,
+               ";try{Disable-VMIntegrationService -VMName ") != 0)
+        return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, vm_name) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o,
+               " -Name 'VSS'}catch{};"
+               "try{Disable-VMIntegrationService -VMName ") != 0)
+        return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, vm_name) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o,
+               " -Name 'Guest Service Interface'}catch{}") != 0)
+        return NX_HV_ERR;
+
+    /* Rogue-DHCP/router packet inspection is pointless on a host-managed
+     * NAT switch; clearing the guards skips that inspection on some
+     * builds. */
+    if (hv_cat(script, sizeof(script), &o,
+               ";try{Set-VMNetworkAdapter -VMName ") != 0) return NX_HV_ERR;
+    if (hv_cat_lit(script, sizeof(script), &o, vm_name) != 0)
+        return NX_HV_ERR;
+    if (hv_cat(script, sizeof(script), &o,
+               " -DhcpGuard $false -RouterGuard $false}catch{};"
+               "'HVRES|OK|tuned'") != 0) return NX_HV_ERR;
     (void)ram_mb;   /* set at New-VM time; changing RAM live is not wanted */
 
     char out[HV_PS_OUT_MAX];

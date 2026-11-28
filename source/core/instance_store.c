@@ -143,6 +143,13 @@ static const KeyDef k_keys[] = {
     { "install_pending",         F_BOOL, offsetof(NxStoredInstance, install_pending),              0 },
     { "vm_guid",                 F_STR,  offsetof(NxStoredInstance, vm_guid),                      48 },
     { "guest_ip",                F_STR,  offsetof(NxStoredInstance, guest_ip),                     64 },
+    /* v3.1 turbo probe cache (absent on v3.0 files = "not probed") */
+    { "turbo_dev",               F_STR,  offsetof(NxStoredInstance, turbo_dev),   NX_TURBO_DEV_MAX },
+    { "turbo_max_x",             F_INT,  offsetof(NxStoredInstance, turbo_max_x),                   0 },
+    { "turbo_max_y",             F_INT,  offsetof(NxStoredInstance, turbo_max_y),                   0 },
+    { "screen_w",                F_INT,  offsetof(NxStoredInstance, screen_w),                      0 },
+    { "screen_h",                F_INT,  offsetof(NxStoredInstance, screen_h),                      0 },
+    { "input_turbo",             F_BOOL, offsetof(NxStoredInstance, config.input_turbo),            0 },
 };
 
 static const char *jp_skip_ws(const char *p, const char *end)
@@ -651,6 +658,13 @@ static int emit_instance(SB *sb, const NxStoredInstance *it)
     EMIT_BOOL(sb, "install_pending",          it->install_pending);
     EMIT_STR (sb, "vm_guid",                  it->vm_guid);
     EMIT_STR (sb, "guest_ip",                 it->guest_ip);
+    /* v3.1 turbo cache + switch */
+    EMIT_STR (sb, "turbo_dev",                it->turbo_dev);
+    EMIT_INT (sb, "turbo_max_x",              it->turbo_max_x);
+    EMIT_INT (sb, "turbo_max_y",              it->turbo_max_y);
+    EMIT_INT (sb, "screen_w",                 it->screen_w);
+    EMIT_INT (sb, "screen_h",                 it->screen_h);
+    EMIT_BOOL(sb, "input_turbo",              it->config.input_turbo);
     return sb_puts(sb, "}");
 }
 
@@ -914,9 +928,17 @@ int nx_store_lock_acquire(void)
 #ifdef _WIN32
     if (s_lock_mutex) return 0;                 /* idempotent re-acquire */
 
-    /* Named global mutex: exists <=> a manager is running.  If the previous
-     * manager crashed the OS destroyed the mutex, so recovery is automatic. */
-    HANDLE m = CreateMutexW(NULL, TRUE, L"Global\\NexusAndroidManagerLock");
+    /* Named session-local mutex: exists <=> a manager is running IN THIS
+     * SESSION. v3.1 switched from the Global\\ namespace: Global\\ object
+     * creation is denied for non-elevated processes in several hardened
+     * configurations (AppContainer, some AV sandboxes, locked-down RDP),
+     * which made nx_store_lock_acquire return -2 on machines that did
+     * nothing wrong. Local\\ is per-session anyway, which is the correct
+     * scope for a per-user emulator manager (two RDP users each get one
+     * manager; the store file itself is already per-data-dir). If the
+     * previous manager crashed the OS destroyed the mutex, so recovery is
+     * automatic. */
+    HANDLE m = CreateMutexW(NULL, TRUE, L"Local\\NexusAndroidManagerLock");
     if (!m) return -2;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(m);

@@ -10,6 +10,8 @@
 #include "util.h"
 #include "instance_store.h"
 #include "hyperv_backend.h"
+#include "adb_integration.h"
+#include "input_turbo.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -448,6 +450,309 @@ static void test_store_v3(void)
           "invalid backends repaired to qemu");
 }
 
+
+/* ================================================================== */
+/* v3.1 "Mượt": input turbo + raw screencap + fast-shell sanity        */
+/* ================================================================== */
+
+static void test_turbo_parsers(void)
+{
+    printf("* turbo: getevent + wm size parsers\n");
+
+    /* Two devices: a small MT device and the real virtual touchscreen -
+     * the parser must prefer the one named "touch" with the bigger max. */
+    static const char gev[] =
+        "add device 1: /dev/input/event2\n"
+        "  name:     \"Virtual tablet\"\n"
+        "  events:\n"
+        "    ABS (0003): 002f  : value 0, min 0, max 9, fuzz 0, flat 0\n"
+        "    ABS (0003): 0035  : value 0, min 0, max 1023, fuzz 0, flat 0\n"
+        "    ABS (0003): 0036  : value 0, min 0, max 599, fuzz 0, flat 0\n"
+        "add device 2: /dev/input/event5\n"
+        "  name:     \"Virtual touchscreen\"\n"
+        "  events:\n"
+        "    KEY (0001): 014a\n"
+        "    ABS (0003): 0035  : value 1231, min 0, max 32767, fuzz 0\n"
+        "    ABS (0003): 0036  : value 765, min 0, max 32767, fuzz 0\n"
+        "add device 3: /dev/input/event6\n"
+        "  name:     \"AT Translated Set 2 keyboard\"\n"
+        "  events:\n"
+        "    KEY (0001): 0001 0002 0003\n";
+
+    NxTurboInfo t;
+    memset(&t, 0, sizeof(t));
+    CHECK(nx_turbo_parse_getevent(gev, &t) == 0, "getevent: mt found");
+    CHECK(strcmp(t.dev, "/dev/input/event5") == 0,
+          "getevent: touchscreen preferred over tablet");
+    CHECK(t.max_x == 32767 && t.max_y == 32767, "getevent: hex max parsed");
+    CHECK(nx_turbo_ready(&t), "getevent: info ready");
+
+    NxTurboInfo t2;
+    memset(&t2, 0, sizeof(t2));
+    CHECK(nx_turbo_parse_getevent("add device 1: /dev/input/event2\n"
+                                  "  name: \"kbd\"\n"
+                                  "  events:\n"
+                                  "    KEY (0001): 0001\n", &t2) != 0,
+          "getevent: no MT device -> not ready");
+    CHECK(!nx_turbo_ready(&t2), "getevent: invalid info rejected");
+
+    int w = 0, h = 0;
+    CHECK(nx_turbo_parse_wm_size("Physical size: 1280x720\n", &w, &h) == 0
+          && w == 1280 && h == 720, "wm size: physical parsed");
+    CHECK(nx_turbo_parse_wm_size("Physical size: 1280x720\n"
+                                 "Override size: 800x600\n", &w, &h) == 0
+          && w == 800 && h == 600, "wm size: override wins");
+    CHECK(nx_turbo_parse_wm_size("garbage", &w, &h) != 0,
+          "wm size: garbage rejected");
+}
+
+static void test_turbo_builders(void)
+{
+    printf("* turbo: tap/swipe/key builders\n");
+
+    NxTurboInfo t;
+    memset(&t, 0, sizeof(t));
+    nx_strlcpy(t.dev, "/dev/input/event5", NX_TURBO_DEV_MAX);
+    t.max_x = 32767;
+    t.max_y = 32767;
+    t.screen_w = 1280;
+    t.screen_h = 720;
+    t.valid = true;
+
+    char buf[NX_TURBO_CMD_MAX];
+    CHECK(nx_turbo_build_tap(buf, sizeof(buf), &t, 640, 360, 0) == 0,
+          "tap: built");
+    CHECK(strstr(buf, "sendevent /dev/input/event5 3 53 ") != NULL,
+          "tap: protocol-B X write");
+    CHECK(strstr(buf, "sendevent /dev/input/event5 3 57 -1") != NULL,
+          "tap: tracking id release");
+    CHECK(strstr(buf, "sendevent /dev/input/event5 0 0 0") != NULL,
+          "tap: SYN present");
+    CHECK(strstr(buf, "sleep 0.030;") != NULL, "tap: default hold sleep");
+
+    /* scaling: the rightmost pixel of a 1280-wide screen maps to the
+     * full evdev range: 1279 * 32767 / (1280-1) == 32767. */
+    CHECK(nx_turbo_build_tap(buf, sizeof(buf), &t, 1279, 0, 0) == 0 &&
+          strstr(buf, " 3 53 32767;") != NULL,
+          "tap: X scaled to evdev max");
+
+    CHECK(nx_turbo_build_swipe(buf, sizeof(buf), &t,
+                               100, 500, 1100, 500, 300) == 0,
+          "swipe: built");
+    CHECK(strstr(buf, "sleep 0.0") != NULL, "swipe: paced with sleeps");
+    {
+        int syns = 0;
+        for (const char *q = buf; (q = strstr(q, " 0 0 0")) != NULL; q++)
+            syns++;
+        CHECK(syns >= 4, "swipe: multiple SYN groups");
+    }
+
+    char code[16];
+    CHECK(nx_turbo_build_key(code, sizeof(code), 4) == 0 &&
+          strcmp(code, "158") == 0, "key: BACK mapped to 158");
+    CHECK(nx_turbo_build_key(code, sizeof(code), 3) == 0 &&
+          strcmp(code, "102") == 0, "key: HOME mapped to 102");
+    CHECK(nx_turbo_build_key(code, sizeof(code), 999) != 0,
+          "key: unmapped rejected (falls back)");
+
+    /* Not-ready info must refuse (engine falls back to plain input). */
+    NxTurboInfo bad;
+    memset(&bad, 0, sizeof(bad));
+    CHECK(nx_turbo_build_tap(buf, sizeof(buf), &bad, 1, 1, 0) != 0,
+          "tap: unprobed info refused");
+}
+
+static void test_raw_to_bmp(void)
+{
+    printf("* turbo: raw screencap -> BMP converter\n");
+
+    /* 2x2 RGBA_8888 with a 12-byte header (no colorspace field). */
+    unsigned char raw12[12 + 2 * 2 * 4];
+    memset(raw12, 0, sizeof(raw12));
+    raw12[0] = 2; raw12[4] = 2; raw12[8] = 1;      /* w=2 h=2 fmt=1 */
+    /* top-left red, top-right green, bottom-left blue, bottom-right white */
+    unsigned char *px = raw12 + 12;
+    px[0] = 255; px[1] = 0;   px[2] = 0;   px[3] = 255;
+    px[4] = 0;   px[5] = 255; px[6] = 0;   px[7] = 255;
+    px[8] = 0;   px[9] = 0;   px[10] = 255; px[11] = 255;
+    px[12] = 255; px[13] = 255; px[14] = 255; px[15] = 255;
+
+    char path[NEXUS_MAX_PATH];
+    nx_path_join(path, (int)sizeof(path), nx_util_data_dir_raw(),
+                 "scap_test12.bmp");
+    CHECK(nx_adb_raw_to_bmp(raw12, (long)sizeof(raw12), path) == 0,
+          "bmp: RGBA 12-byte header written");
+
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL, "bmp: file exists");
+    if (f) {
+        unsigned char b[128];
+        size_t n = fread(b, 1, sizeof(b), f);
+        fclose(f);
+        remove(path);
+        /* 2px rows of 24-bit BGR pad to 8 bytes each -> 54 + 2*8 */
+        CHECK(n >= 14 + 40 + 16, "bmp: full size (54 + 2 padded rows)");
+        CHECK(b[0] == 'B' && b[1] == 'M', "bmp: magic");
+        unsigned fsz = b[2] | (b[3] << 8) | (b[4] << 16) | ((unsigned)b[5] << 24);
+        CHECK(fsz == 54 + 16, "bmp: file size field");
+        /* width/height in BIH */
+        unsigned bw = b[18] | (b[19] << 8) | (b[20] << 16) | ((unsigned)b[21] << 24);
+        unsigned bh = b[22] | (b[23] << 8) | (b[24] << 16) | ((unsigned)b[25] << 24);
+        CHECK(bw == 2 && bh == 2, "bmp: 2x2 dims");
+        /* bottom-up: first row = original bottom row (blue, white) */
+        CHECK(b[54] == 255 && b[55] == 0 && b[56] == 0,
+              "bmp: bottom-left pixel is BGR blue");
+        CHECK(b[57] == 255 && b[58] == 255 && b[59] == 255,
+              "bmp: bottom-right pixel white");
+    }
+
+    /* 16-byte header (with colorspace) must be derived from length. */
+    unsigned char raw16[16 + 2 * 2 * 4];
+    memcpy(raw16, raw12, 12);
+    memset(raw16 + 12, 0, 4);
+    memcpy(raw16 + 16, raw12 + 12, 16);
+    char path16[NEXUS_MAX_PATH];
+    nx_path_join(path16, (int)sizeof(path16), nx_util_data_dir_raw(),
+                 "scap_test16.bmp");
+    CHECK(nx_adb_raw_to_bmp(raw16, (long)sizeof(raw16), path16) == 0,
+          "bmp: 16-byte header derived");
+    remove(path16);
+
+    /* RGB_565: 2x2, 2 bytes/px, 12-byte header. */
+    unsigned char raw565[12 + 2 * 2 * 2];
+    memset(raw565, 0, sizeof(raw565));
+    raw565[0] = 2; raw565[4] = 2; raw565[8] = 3;      /* fmt=3 */
+    /* full red pixel: r5=31 g6=0 b5=0 -> 0xF800 LE */
+    raw565[12] = 0x00; raw565[13] = 0xF8;
+    char path565[NEXUS_MAX_PATH];
+    nx_path_join(path565, (int)sizeof(path565), nx_util_data_dir_raw(),
+                 "scap_test565.bmp");
+    CHECK(nx_adb_raw_to_bmp(raw565, (long)sizeof(raw565), path565) == 0,
+          "bmp: RGB_565 written");
+    f = fopen(path565, "rb");
+    if (f) {
+        unsigned char b[128];
+        size_t n = fread(b, 1, sizeof(b), f);
+        fclose(f);
+        remove(path565);
+        /* 565 full red at TOP-left: BMP is bottom-up, so the top row is
+         * the LAST 8 bytes (offset 62); BGR(0,0,255) at b[62..64].
+         * r5=31 -> r8 = (31<<3)|(31>>2) = 255. */
+        CHECK(n >= 70 && b[62] == 0 && b[63] == 0 && b[64] == 255,
+              "bmp: 565 red -> BGR(0,0,255)");
+    } else {
+        CHECK(false, "bmp: 565 file exists");
+    }
+
+    /* Garbage lengths must be rejected, never produce a broken file. */
+    CHECK(nx_adb_raw_to_bmp(raw12, 20, path) != 0, "bmp: short buffer rejected");
+    CHECK(nx_adb_raw_to_bmp(raw12, (long)sizeof(raw12), "") != 0,
+          "bmp: empty path rejected");
+}
+
+static void test_fsh_sanity(void)
+{
+    printf("* turbo: fast-shell channel sanity (no adb)\n");
+
+    /* Without a real adb the channel must fail FAST and predictably -
+     * never hang, never crash. (nx_adb_init scans PATH + data dir; the
+     * test environment has no adb, so g_adb_exe stays empty.) */
+    CHECK(nx_fsh_open("127.0.0.1:5556") != 0,
+          "fsh: open without adb fails");
+    CHECK(!nx_fsh_alive("127.0.0.1:5556"), "fsh: not alive");
+    CHECK(nx_fsh_send("127.0.0.1:5556", "echo hi", NULL, 0, 1000) == -110
+          || nx_fsh_send("127.0.0.1:5556", "echo hi", NULL, 0, 1000) == -101,
+          "fsh: send on dead channel -> -110/-101");
+    CHECK(nx_fsh_send("127.0.0.1:5556", "line1\nline2", NULL, 0, 1000) == -101,
+          "fsh: multiline command rejected");
+    nx_fsh_close_all();                            /* must not crash */
+    CHECK(1, "fsh: close_all on empty state ok");
+}
+
+static void test_store_turbo_fields(void)
+{
+    printf("* store v3.1 turbo fields roundtrip\n");
+
+    NxStore st;
+    memset(&st, 0, sizeof(st));
+    st.next_id = 7;
+    st.count = 1;
+    memset(&st.items[0], 0, sizeof(st.items[0]));
+    st.items[0].id = 6;
+    nx_strlcpy(st.items[0].config.name, "TurboFarm",
+               sizeof(st.items[0].config.name));
+    st.items[0].config.input_turbo = true;
+    nx_strlcpy(st.items[0].turbo_dev, "/dev/input/event5",
+               sizeof(st.items[0].turbo_dev));
+    st.items[0].turbo_max_x = 32767;
+    st.items[0].turbo_max_y = 32767;
+    st.items[0].screen_w = 1280;
+    st.items[0].screen_h = 720;
+    st.items[0].adb_port = 5556;
+    st.items[0].vnc_port = 5901;
+    st.items[0].qmp_port = 4444;
+
+    CHECK(nx_store_save(&st) == 0, "turbo store: save ok");
+
+    NxStore ld;
+    memset(&ld, 0, sizeof(ld));
+    CHECK(nx_store_load(&ld) == 0, "turbo store: load ok");
+    CHECK(ld.count == 1 && ld.items[0].id == 6, "turbo store: instance back");
+    CHECK(ld.items[0].config.input_turbo == true, "turbo store: switch back");
+    CHECK(strcmp(ld.items[0].turbo_dev, "/dev/input/event5") == 0,
+          "turbo store: device back");
+    CHECK(ld.items[0].turbo_max_x == 32767 && ld.items[0].screen_w == 1280,
+          "turbo store: extents back");
+}
+
+
+static void test_turbo_engine_api(void)
+{
+    printf("* turbo: engine API (regression: v3.1.0 deadlock)\n");
+
+    CHECK(nexus_init() == 0, "turbo api: engine init");
+
+    NexusInstanceConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    nx_strlcpy(cfg.name, "TurboApi", sizeof(cfg.name));
+    cfg.cpu_cores = 1;
+    cfg.ram_mb = 512;
+    cfg.storage_gb = 4;
+    cfg.width = 720;
+    cfg.height = 1280;
+    cfg.dpi = 160;
+    cfg.enable_adb = true;
+    int id = nexus_create_instance(&cfg);
+    CHECK(id >= 1, "turbo api: instance created");
+
+    /* v3.1.0 shipped a double-LOCK() in nexus_set_turbo that deadlocked
+     * Linux on the first toggle; both toggles below MUST return. */
+    CHECK(nexus_get_turbo(id) == 1, "turbo api: default ON for new instances");
+    CHECK(nexus_set_turbo(id, 0) == 0, "turbo api: off returns (no deadlock)");
+    CHECK(nexus_get_turbo(id) == 0, "turbo api: off persisted");
+    CHECK(nexus_set_turbo(id, 1) == 0, "turbo api: on returns (no deadlock)");
+    CHECK(nexus_get_turbo(id) == 1, "turbo api: on persisted");
+
+    /* Probe cache cleared by 'off' (re-probe on next on/start). */
+    {
+        NexusInstanceInfo info;
+        CHECK(nexus_get_instance_info(id, &info) == 0, "turbo api: info ok");
+        CHECK(info.turbo_dev[0] == '\0', "turbo api: cache cleared by off");
+    }
+
+    /* Input on a stopped instance fails cleanly (no adb) - and must not
+     * disturb the turbo state. */
+    CHECK(nexus_input_tap(id, 100, 100) != 0, "turbo api: tap fails w/o adb");
+    CHECK(nexus_get_turbo(id) == 1, "turbo api: state survives failed input");
+
+    /* Unknown instance. */
+    CHECK(nexus_get_turbo(9999) == -1, "turbo api: unknown id -> -1");
+    CHECK(nexus_set_turbo(9999, 1) == -1, "turbo api: set unknown -> -1");
+
+    CHECK(nexus_delete_instance(id) == 0, "turbo api: cleanup");
+    nexus_shutdown();
+}
+
 int main(void)
 {
     printf("Nexus Android Emulator v%s - self tests\n\n",
@@ -464,6 +769,12 @@ int main(void)
     test_hv_parse_kv();
     test_hv_subnet_range();
     test_store_v3();
+    test_turbo_parsers();
+    test_turbo_builders();
+    test_raw_to_bmp();
+    test_fsh_sanity();
+    test_store_turbo_fields();
+    test_turbo_engine_api();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

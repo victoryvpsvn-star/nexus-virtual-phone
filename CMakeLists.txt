@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NexusAndroid VERSION 3.0.0 LANGUAGES C)
+project(NexusAndroid VERSION 3.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -28,6 +28,7 @@ set(CORE_SOURCES
     source/core/hyperv_backend.c
     source/core/watchdog.c
     source/core/adb_integration.c
+    source/core/input_turbo.c
     source/core/emulation_engine.c
 )
 

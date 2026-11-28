@@ -10,9 +10,12 @@
  *       the parent console (cmd.exe / PowerShell) or allocate a fresh
  *       one, redirect stdout/stderr/stdin to it, then hand off to
  *       cli_main() from cli.c so the GUI binary doubles as a full CLI.
- *     - launched bare -> run the Win32 GUI (gui_win.c) after
- *       nexus_init(); nexus_shutdown() runs on GUI exit (it detaches
- *       still-running QEMU children instead of killing them).
+ *     - launched bare -> run the Win32 GUI (gui_win.c). v3.1: the window
+ *       is created and shown FIRST and nexus_init() runs on a background
+ *       thread (init can block for tens of seconds in PowerShell probes
+ *       when Hyper-V instances exist - v3.0 blocked the window on it,
+ *       which users saw as "opened but nothing appeared"). gui_win.c
+ *       posts the result back to the window and owns nexus_shutdown().
  *
  *   Linux ("nexus-gui", console subsystem):
  *     gui_win.c compiles to an empty translation unit (it is one big
@@ -87,20 +90,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         return rc;
     }
 
-    /* ---- GUI mode ---- */
-    if (nexus_init() != 0) {
-        MessageBoxA(NULL,
-                    "Failed to initialize the Nexus engine.\n"
-                    "Check the data directory permissions.",
-                    NEXUS_APP_NAME " v" NEXUS_VERSION_STRING,
-                    MB_ICONERROR);
-        return 1;
-    }
-
+    /* ---- GUI mode (v3.1: window FIRST, engine init in background) ----
+     * nexus_init() can block for tens of seconds (PowerShell adoption
+     * probes per Hyper-V instance, ADB endpoint discovery). Showing the
+     * window before it starts guarantees the user ALWAYS sees the UI
+     * within milliseconds; gui_win.c greys the actions out until the
+     * engine is up and calls nexus_shutdown() on exit. */
     rc = gui_run(hInstance);
 
-    /* Handles still-running QEMU instances (detaches them). */
-    nexus_shutdown();
     return rc;
 }
 

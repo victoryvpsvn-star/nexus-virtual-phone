@@ -3,6 +3,82 @@
 All notable changes to this project are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.1.0] — 2026-11-28 — "Mượt"
+
+**The smoothness release: input latency, screenshot speed, VM tuning.** v3.1 attacks the three
+places a treo farm feels lag — how long a tap takes to land, how long a screenshot takes to
+capture, and how the VM is tuned underneath. All numbers are practical estimates on common
+desktop hardware, not lab benchmarks; the new Vietnamese perf guide
+([docs/PERF.vi.md](docs/PERF.vi.md)) explains each change and how to measure it on your own
+machine.
+
+### Added
+
+- Input turbo: a `sendevent` fast path for input injection. Instead of spawning a JVM-backed
+  `input` command inside the guest for every gesture, Nexus writes the raw evdev event
+  sequence to the guest's touchscreen device in a single shell command (swipes are
+  interpolated at ~60 Hz for smooth trajectories). Tap latency drops from ~400 ms to ~40–80 ms
+  on common hardware (estimate). CLI: `nexus turbo <id> [on|off]` (no argument shows the
+  current state), default **ON**. Automatic fallback to the classic `input` path when the guest
+  has no standard touchscreen device — 3 consecutive failures disable turbo for the session.
+  Caveat, stated up front: turbo writes straight to kernel input, so if a game's anti-cheat
+  flags "too perfect" input, turn it off.
+- Fast screenshots: `nexus screenshot <id> --fast` — reads the raw framebuffer (RGBA) and packs
+  a BMP host-side, skipping the guest PNG encode; typically 2–4x faster and meant for periodic
+  monitoring loops. The default output stays PNG for compatibility.
+- Persistent fast-shell ADB channels: up to four long-lived `adb shell` connections (one per
+  actively used instance, LRU beyond that), shared by input injection, macros and keep-alive —
+  one spawn, N commands (no more adb.exe per tap; macros and keep-alive benefit the most).
+- QEMU smoothness tuning: `hpet=off`, `-cpu max` (resolves to the host model plus all KVM
+  features — within noise of `-cpu host`, but unlike `host` it also boots on the TCG fallback
+  when a machine's KVM is writable-but-broken), `virtio-rng-pci` (no
+  more entropy-starved boot stalls on Linux), `aio=io_uring` auto-probe (QEMU >= 5.0 + KVM,
+  silently disabled when unsupported) and `cache=writeback` for the `performance` profile
+  only — with the honest trade-off documented in the perf guide: writeback is faster, but a
+  sudden power loss carries a small qcow2 corruption risk, so serious farms should stay on
+  treo/balanced with writethrough.
+- Hyper-V tune v2: legacy-compat processor mode off, VSS and Guest Service Interface
+  integration services disabled (background services a treo machine does not use — ADB does
+  that work), DhcpGuard/RouterGuard off — on top of the v3.0 set (auto-checkpoints off,
+  DynamicMemory off, CompatibilityForMigration off).
+- Documentation: new Vietnamese performance guide ([docs/PERF.vi.md](docs/PERF.vi.md)) — turbo
+  input, fast screenshots, the fast-shell channel, profile choice, Hyper-V/QEMU tuning and a
+  self-measurement recipe.
+
+### Fixed
+
+- **GUI "opened but nothing appeared" (the big v3.0 report):** the window was only created
+  AFTER `nexus_init()` finished, and init can spend tens of seconds in PowerShell probes
+  (one per Hyper-V instance) plus ADB discovery before that — on machines with a few VMs the
+  app looked dead. The window now shows within milliseconds and the engine initializes on a
+  background thread; every action is guarded until it is ready, and a millisecond-stamped
+  `<data>/logs/gui-boot.log` records each boot step so any future "it does not open" report
+  is diagnosable from the log.
+- **Turbo never disables on a healthy device again:** v3.1.0-rc counted transport failures
+  (busy guest, flaky adb) toward the "3 strikes disable" rule and could wipe the persisted
+  probe cache; only a real guest-side `sendevent` rejection counts now (transport trouble is
+  neutral). Also, a `text` event no longer drops turbo for the rest of a macro.
+- Fast screenshot on Windows: the raw capture could never land in the destination file
+  (internal temp-path mixup) and non-ASCII user profile paths (`C:\Users\Nguyễn\...`)
+  broke the BMP writer — both fixed with UTF-16-safe file I/O everywhere.
+- Deadlock: `nexus turbo <id> on|off` re-locked the engine mutex on Linux (found by the
+  pre-ship bug-hunt; a regression test now pins it).
+- Manager singleton mutex moved from the `Global\` namespace to `Local\`: `Global\` object
+  creation is denied for non-elevated processes on several hardened Windows configurations,
+  which made the lock report errors on machines that did nothing wrong.
+- Hyper-V tune script buffer truncation (`nums[96]` scratch array) that made the WHOLE v3.0
+  tune script a PowerShell parse error — v3.0 tuning never actually applied; it does now (the
+  v3.1 additions above are applied by the same fixed script).
+- GUI freezes: the Doctor and Hyper-V Status buttons ran their PowerShell probes on the GUI
+  thread (5–15 s of frozen window); both now run on a worker thread and pop the report when
+  ready.
+
+### Changed
+
+- GUI: adaptive refresh — the instance list refreshes every 1.2 s while any VM is running and
+  every 4 s when idle.
+- `nexus version` reports 3.1.0.
+
 ## [3.0.0] — 2026-11-28
 
 **Hyper-V native backend — no QEMU download on Windows.** On Windows, Nexus now runs Android-x86

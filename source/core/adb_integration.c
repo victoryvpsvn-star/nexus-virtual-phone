@@ -153,8 +153,10 @@
 #  include <fcntl.h>
 #  include <signal.h>
 #  include <time.h>
+#  include <pthread.h>
 #  include <sys/types.h>
 #  include <sys/wait.h>
+#  include <sys/stat.h>
 #  include <poll.h>
 #endif
 
@@ -1278,9 +1280,14 @@ static int nx__macro_path(const char *name, char *path, size_t plen)
     return 0;
 }
 
-int nx_macro_play_serial(const char *serial, const char *macro_name,
-                          int repeat_count)
+/* v3.1: shared core (turbo-aware). turbo == NULL -> plain path, which is
+ * the documented behavior of nx_macro_play_serial. A mid-macro guest-side
+ * fast-path failure degrades the REMAINING events to the plain path (a
+ * macro must never abort because the sendevent device vanished). */
+static int nx__macro_play_core(const char *serial, const char *macro_name,
+                               int repeat_count, const NxTurboInfo *turbo)
 {
+    const NxTurboInfo *t = turbo;              /* cleared on fast failure */
     char path[NEXUS_MAX_PATH];
     int prc = nx__macro_path(macro_name, path, sizeof(path));
     if (prc != 0) return prc;
@@ -1383,25 +1390,43 @@ int nx_macro_play_serial(const char *serial, const char *macro_name,
                 }
 
                 int irc = 0;
+                bool fast_used = false;
+                bool fast_rejected = false;
                 switch (ev[i].kind) {
                     case 0:
-                        irc = nx_input_tap_serial(serial, ev[i].v[0], ev[i].v[1]);
+                        irc = nx_input_tap_t_serial(serial, ev[i].v[0],
+                                                    ev[i].v[1], t,
+                                                    &fast_used,
+                                                    &fast_rejected);
                         break;
                     case 1:
-                        irc = nx_input_swipe_serial(serial, ev[i].v[0], ev[i].v[1],
-                                                    ev[i].v[2], ev[i].v[3],
-                                                    ev[i].v[4]);
+                        irc = nx_input_swipe_t_serial(serial, ev[i].v[0],
+                                                      ev[i].v[1], ev[i].v[2],
+                                                      ev[i].v[3], ev[i].v[4],
+                                                      t, &fast_used,
+                                                      &fast_rejected);
                         break;
                     case 2:
-                        irc = nx_input_key_serial(serial, ev[i].v[0]);
+                        irc = nx_input_key_t_serial(serial, ev[i].v[0], t,
+                                                    &fast_used,
+                                                    &fast_rejected);
                         break;
                     case 3:
+                        /* text has no turbo path BY DESIGN: it must not
+                         * count as a fast-path failure (v3.1.1 bugfix -
+                         * one text event used to drop turbo for the whole
+                         * rest of the macro). */
                         if (ev[i].text)
                             irc = nx_input_text_serial(serial, ev[i].text);
                         break;
                     default:
                         break;
                 }
+                /* Only a REAL guest-side rejection drops the turbo info:
+                 * transport trouble is neutral, and 'text' events never
+                 * touch the fast path. */
+                if (irc == 0 && t && fast_rejected)
+                    t = NULL;
                 if (irc != 0)
                     rc = -4;         /* input failed (adb/device gone) -> abort */
             }
@@ -1419,4 +1444,1119 @@ int nx_macro_play(int port, const char *macro_name, int repeat_count)
     if (nx__serial_from_port(port, serial, sizeof(serial)) != 0)
         return -3;
     return nx_macro_play_serial(serial, macro_name, repeat_count);
+}
+
+/* v3.1: public wrappers around the shared core. */
+int nx_macro_play_t_serial(const char *serial, const char *macro_name,
+                           int repeat_count, const NxTurboInfo *t)
+{
+    return nx__macro_play_core(serial, macro_name, repeat_count, t);
+}
+
+int nx_macro_play_serial(const char *serial, const char *macro_name,
+                         int repeat_count)
+{
+    return nx__macro_play_core(serial, macro_name, repeat_count, NULL);
+}
+
+/* ================================================================== */
+/* v3.1 "Mượt" (smoothness) additions                                  */
+/* ================================================================== */
+/* Three facilities, one goal: cut per-event latency from ~300 ms       */
+/* ("input tap" = app_process spawn in the guest + adb.exe spawn on the */
+/* host) to ~10-40 ms:                                                 */
+/*   1. nx_fsh_*        - ONE persistent "adb shell" child per serial; */
+/*                        commands ride a marker-framed stdin/stdout    */
+/*                        channel (no adb.exe spawn per event).         */
+/*   2. turbo _t input  - sendevent protocol-B events built by          */
+/*                        input_turbo.c, sent over (1).                 */
+/*   3. raw screencap   - "exec-out screencap" (no guest PNG encode) +  */
+/*                        host-side BMP writer.                         */
+/*                                                                     */
+/* FSH CHANNEL DESIGN (single channel, engine-thread-safe):            */
+/*   - One live channel per process (contract in the header). A static */
+/*     struct holds: serial, child handles (pid/HANDLE), pipe fds, a   */
+/*     rolling read buffer, a send counter and a desync flag.          */
+/*   - Marker protocol: "<cmd>;echo __NXFSH<seq>_$?__" -> the guest    */
+/*     prints "__NXFSH<seq>_<rc>__" when the command finished. The seq */
+/*     makes stale markers (a previous timeout whose marker arrived    */
+/*     late) detectable: they are drained and discarded before the     */
+/*     next command is sent.                                           */
+/*   - Desync handling: a timeout leaves the channel marked desynced   */
+/*     but OPEN (per contract). The next send first drains up to 3 s   */
+/*     for the stale marker; if it never arrives the channel is killed */
+/*     and reopened (state becomes consistent again).                  */
+/*   - Child stderr -> NUL: adb diagnostics ("error: device offline")  */
+/*     must never pollute the marker stream; those failures surface as */
+/*     EOF on stdout instead.                                          */
+/*   - Everything runs under one mutex; nx_fsh_send from the watchdog  */
+/*     keep-alive thread and the engine input path serialize cleanly.  */
+
+#include "input_turbo.h"
+
+#define NX_FSH_RBUF_MAX     (256 * 1024)   /* rolling read buffer        */
+#define NX_FSH_DRAIN_MS     3000           /* stale-marker drain budget  */
+#define NX_FSH_PEEK_MS      10             /* read-poll slice            */
+#define NX_FSH_LINE_MAX     (NX_TURBO_CMD_MAX + 64)
+
+typedef struct {
+    char     serial[NX_ADB_SERIAL_MAX];
+    bool     open;                         /* channel usable             */
+    bool     desync;                       /* timed-out marker pending   */
+    uint64_t seq;                          /* send counter (marker id)   */
+    uint64_t last_use;                     /* LRU tick (v3.1.1)          */
+    /* rolling buffer: bytes read from the child but not yet consumed    */
+    char     rbuf[NX_FSH_RBUF_MAX];
+    size_t   rlen;
+#ifdef _WIN32
+    HANDLE   h_proc;
+    HANDLE   h_stdin_w;                    /* parent's write end         */
+    HANDLE   h_stdout_r;                   /* parent's read end          */
+#else
+    pid_t    pid;
+    int      fd_in_w;                      /* parent's stdin write end   */
+    int      fd_out_r;                     /* parent's stdout read end   */
+#endif
+} NxFshChannel;
+
+/* v3.1.1: a small PER-SERIAL table instead of one global channel. One
+ * channel meant the engine (instance A) and the watchdog keep-alive
+ * (instance B) swapped the single "adb shell" child on nearly every
+ * event - a kill+respawn per cross-serial call and a global mutex
+ * serializing everyone. Four slots cover a typical actively-driven set;
+ * beyond that, LRU eviction keeps the working set hot. */
+#define NX_FSH_CHANNELS 4
+static NxFshChannel s_fsh[NX_FSH_CHANNELS];
+static uint64_t     s_fsh_tick = 0;        /* LRU clock                  */
+
+/* Find the open channel for `serial` (NULL when none). */
+static NxFshChannel *fsh_by_serial(const char *serial)
+{
+    for (int i = 0; i < NX_FSH_CHANNELS; i++)
+        if (s_fsh[i].open && strcmp(s_fsh[i].serial, serial) == 0)
+            return &s_fsh[i];
+    return NULL;
+}
+
+/* Pick the slot for a new channel: a free one, else the least recently
+ * used (its child is killed by fsh_spawn_locked). */
+static NxFshChannel *fsh_pick_slot(void)
+{
+    NxFshChannel *best = &s_fsh[0];
+    for (int i = 0; i < NX_FSH_CHANNELS; i++) {
+        if (!s_fsh[i].open)
+            return &s_fsh[i];
+        if (s_fsh[i].last_use < best->last_use)
+            best = &s_fsh[i];
+    }
+    return best;
+}
+
+/* Forward declarations (definition order below). */
+static void fsh_append_locked(NxFshChannel *c, const char *data, size_t n);
+static int  fsh_wait_marker_locked(NxFshChannel *c, uint64_t want_seq,
+                                   int timeout_ms, char *out, int out_len);
+
+#ifdef _WIN32
+/* INIT_ONCE (not a hand-rolled flag): two threads hitting fsh_lock()
+ * concurrently on the first call must never both run
+ * InitializeCriticalSection on the same storage - that is UB and typically
+ * hangs the engine + watchdog for good. InitOnceExecuteOnce is exactly
+ * this guarantee (Vista+, we target 0x0601). */
+static INIT_ONCE s_fsh_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION s_fsh_cs;
+static BOOL CALLBACK fsh_cs_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&s_fsh_cs);
+    return TRUE;
+}
+static void fsh_lock(void)
+{
+    InitOnceExecuteOnce(&s_fsh_once, fsh_cs_init, NULL, NULL);
+    EnterCriticalSection(&s_fsh_cs);
+}
+static void fsh_unlock(void) { LeaveCriticalSection(&s_fsh_cs); }
+#else
+static pthread_mutex_t s_fsh_mx = PTHREAD_MUTEX_INITIALIZER;
+static void fsh_lock(void)   { (void)pthread_mutex_lock(&s_fsh_mx); }
+static void fsh_unlock(void) { (void)pthread_mutex_unlock(&s_fsh_mx); }
+#endif
+
+/* ---- low-level kill/close ---------------------------------------- */
+static void fsh_kill_child_locked(NxFshChannel *c)
+{
+    if (!c)
+        return;
+#ifdef _WIN32
+    if (c->h_proc != NULL) {
+        TerminateProcess(c->h_proc, 1);
+        WaitForSingleObject(c->h_proc, 3000);
+        CloseHandle(c->h_proc);
+        c->h_proc = NULL;
+    }
+    if (c->h_stdin_w != NULL) { CloseHandle(c->h_stdin_w); c->h_stdin_w = NULL; }
+    if (c->h_stdout_r != NULL) { CloseHandle(c->h_stdout_r); c->h_stdout_r = NULL; }
+#else
+    if (c->pid > 0) {
+        kill(c->pid, SIGKILL);
+        int st;
+        while (waitpid(c->pid, &st, 0) < 0 && errno == EINTR) { /* reap */ }
+        c->pid = 0;
+    }
+    if (c->fd_in_w >= 0) { close(c->fd_in_w); c->fd_in_w = -1; }
+    if (c->fd_out_r >= 0) { close(c->fd_out_r); c->fd_out_r = -1; }
+#endif
+    c->open = false;
+    c->desync = false;
+    c->rlen = 0;
+    c->serial[0] = '\0';
+}
+
+/* ---- spawn "adb -s <serial> shell" -------------------------------- */
+static int fsh_spawn_locked(NxFshChannel *c, const char *serial)
+{
+    if (!serial || !serial[0]) return -1;
+    if (!g_adb_exe[0])
+        (void)nx_adb_init();
+    if (!g_adb_exe[0]) return -1;
+
+    /* fresh state (kills the previous child when the slot was in use) */
+    fsh_kill_child_locked(c);
+    nx_strlcpy(c->serial, serial, sizeof(c->serial));
+
+    char *argv[8];
+    int n = 0;
+    argv[n++] = (char *)"adb";
+    argv[n++] = (char *)"-s";
+    argv[n++] = (char *)serial;
+    argv[n++] = (char *)"shell";
+    argv[n] = NULL;
+
+#ifdef _WIN32
+    /* Two pipes: child stdin <- us, child stdout -> us. Both child ends
+     * inheritable. Child stderr -> NUL so adb noise never pollutes the
+     * marker stream. */
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = (DWORD)sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE in_rd = NULL, in_wr = NULL, out_rd = NULL, out_wr = NULL;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ |
+                             FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    if (!CreatePipe(&in_rd, &in_wr, &sa, 0)) { if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul); return -1; }
+    if (!CreatePipe(&out_rd, &out_wr, &sa, 0)) {
+        CloseHandle(in_rd); CloseHandle(in_wr);
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        return -1;
+    }
+    /* Parent ends must NOT be inherited by the child. */
+    SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
+
+    wchar_t wcmd[NX_ADB_CMDLINE_MAX];
+    wchar_t wexe[NEXUS_MAX_PATH];
+    int ok = nx__win_build_cmdline(g_adb_exe, argv, wcmd, NX_ADB_CMDLINE_MAX) == 0 &&
+             nx_utf8_to_utf16(g_adb_exe, wexe, NEXUS_MAX_PATH) == 0;
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    if (ok) {
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = in_rd;
+        si.hStdOutput = out_wr;
+        si.hStdError = (nul != INVALID_HANDLE_VALUE) ? nul : out_wr;
+        ok = CreateProcessW(wexe, wcmd, NULL, NULL, TRUE,
+                            CREATE_NO_WINDOW, NULL, NULL, &si, &pi) != 0;
+    }
+    /* Child has its own inherited copies now. The PARENT ends (in_wr,
+     * out_rd) are only owned by s_fsh on success - on failure they must
+     * be closed here too or every retry leaks two handles (a 500-event
+     * macro with a dead adb would leak ~1000). */
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) {
+        CloseHandle(in_wr);
+        CloseHandle(out_rd);
+        return -1;
+    }
+
+    CloseHandle(pi.hThread);
+    c->h_proc = pi.hProcess;
+    c->h_stdin_w = in_wr;
+    c->h_stdout_r = out_rd;
+    c->open = true;
+    c->desync = false;
+    c->rlen = 0;
+    return 0;
+#else
+    int inp[2], outp[2];
+    if (pipe(inp) != 0) return -1;
+    if (pipe(outp) != 0) { close(inp[0]); close(inp[1]); return -1; }
+
+    pid_t p = fork();
+    if (p < 0) {
+        close(inp[0]); close(inp[1]);
+        close(outp[0]); close(outp[1]);
+        return -1;
+    }
+    if (p == 0) {
+        /* child: wire pipes, silence stderr, exec adb */
+        dup2(inp[0], 0);
+        dup2(outp[1], 1);
+        int nulfd = open("/dev/null", O_WRONLY);
+        if (nulfd >= 0) dup2(nulfd, 2);
+        close(inp[0]); close(inp[1]);
+        close(outp[0]); close(outp[1]);
+        signal(SIGPIPE, SIG_DFL);
+        execv(g_adb_exe, argv);
+        _exit(127);
+    }
+    close(inp[0]);
+    close(outp[1]);
+    c->pid = p;
+    c->fd_in_w = inp[1];
+    c->fd_out_r = outp[0];
+    c->open = true;
+    c->desync = false;
+    c->rlen = 0;
+    return 0;
+#endif
+}
+
+/* ---- non-blocking read -------------------------------------------- */
+/* Polls the child's stdout; any bytes read are APPENDED to the rolling
+ * buffer. Returns 1: new data arrived. 0: nothing right now.
+ * -1: EOF/child dead. */
+static int fsh_read_locked(NxFshChannel *c, int wait_ms)
+{
+    char chunk[4096];
+    int got = 0;
+#ifdef _WIN32
+    DWORD avail = 0;
+    if (!PeekNamedPipe(c->h_stdout_r, NULL, 0, NULL, &avail, NULL)) {
+        /* pipe broken = child gone */
+        return -1;
+    }
+    if (avail == 0) {
+        /* Also detect a dead child: a closed adb with an empty pipe. */
+        DWORD ec = 0;
+        if (GetExitCodeProcess(c->h_proc, &ec) && ec != STILL_ACTIVE)
+            return -1;
+        if (wait_ms > 0) nx__sleep_ms(wait_ms < NX_FSH_PEEK_MS ? wait_ms : NX_FSH_PEEK_MS);
+        return 0;
+    }
+    if (avail > sizeof(chunk)) avail = sizeof(chunk);
+    DWORD dw = 0;
+    if (!ReadFile(c->h_stdout_r, chunk, avail, &dw, NULL) || dw == 0)
+        return -1;
+    got = (int)dw;
+#else
+    struct pollfd pf;
+    pf.fd = c->fd_out_r;
+    pf.events = POLLIN;
+    int pr = poll(&pf, 1, wait_ms > 0 ? wait_ms : 0);
+    if (pr < 0) {
+        if (errno == EINTR) return 0;
+        return -1;
+    }
+    if (pr == 0) return 0;
+    ssize_t r = read(c->fd_out_r, chunk, sizeof(chunk));
+    if (r == 0) return -1;                 /* EOF */
+    if (r < 0) return (errno == EAGAIN || errno == EINTR) ? 0 : -1;
+    got = (int)r;
+#endif
+    if (got > 0)
+        fsh_append_locked(c, chunk, (size_t)got);
+    return got > 0 ? 1 : 0;
+}
+
+/* Append bytes to the rolling buffer; drop the head when full. */
+static void fsh_append_locked(NxFshChannel *c, const char *data, size_t n)
+{
+    if (n > NX_FSH_RBUF_MAX) {
+        data += n - NX_FSH_RBUF_MAX;
+        n = NX_FSH_RBUF_MAX;
+    }
+    if (n + c->rlen > NX_FSH_RBUF_MAX) {
+        size_t drop = n + c->rlen - NX_FSH_RBUF_MAX;
+        memmove(c->rbuf, c->rbuf + drop, c->rlen - drop);
+        c->rlen -= drop;
+    }
+    memcpy(c->rbuf + c->rlen, data, n);
+    c->rlen += n;
+}
+
+/* Find "__NXFSH<seq>_<rc>__" for ANY seq in rbuf[0..rlen). On hit:
+ * fill *seq_out and *rc_out, return the marker start offset; -1 if none. */
+static long fsh_find_marker(const char *buf, size_t len,
+                            uint64_t *seq_out, int *rc_out)
+{
+    static const char tag[] = "__NXFSH";
+    const size_t taglen = sizeof(tag) - 1;
+    for (size_t i = 0; i + taglen + 8 <= len; i++) {
+        if (memcmp(buf + i, tag, taglen) != 0)
+            continue;
+        uint64_t seq = 0;
+        size_t q = i + taglen;
+        size_t digits = 0;
+        while (q < len && buf[q] >= '0' && buf[q] <= '9' && digits < 20) {
+            seq = seq * 10 + (uint64_t)(buf[q] - '0');
+            q++; digits++;
+        }
+        if (digits == 0 || q >= len || buf[q] != '_')
+            continue;
+        q++;
+        int rc = 0;
+        int sign = 1;
+        if (q < len && buf[q] == '-') { sign = -1; q++; }
+        size_t rd = 0;
+        while (q < len && buf[q] >= '0' && buf[q] <= '9' && rd < 9) {
+            rc = rc * 10 + (buf[q] - '0');
+            q++; rd++;
+        }
+        if (rd == 0 || q + 1 >= len || buf[q] != '_' || buf[q + 1] != '_')
+            continue;
+        if (seq_out) *seq_out = seq;
+        if (rc_out) *rc_out = sign * rc;
+        return (long)i;
+    }
+    return -1;
+}
+
+/* Consume rbuf up to (and including) the marker at offset off; the bytes
+ * before it are the command output -> copied to out (capped). */
+static void fsh_consume_locked(NxFshChannel *c, long off, size_t marker_len,
+                               char *out, int out_len)
+{
+    size_t keep_from = (size_t)off + marker_len;
+    size_t out_n = (size_t)off;
+
+    if (out && out_len > 0) {
+        int n = (out_n < (size_t)(out_len - 1)) ? (int)out_n : out_len - 1;
+        memcpy(out, c->rbuf, (size_t)n);
+        out[n] = '\0';
+        /* strip trailing \r\n for tidy CLI output */
+        while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
+            out[--n] = '\0';
+    }
+    if (keep_from <= c->rlen) {
+        memmove(c->rbuf, c->rbuf + keep_from, c->rlen - keep_from);
+        c->rlen -= keep_from;
+        /* Skip the marker's line terminator so the NEXT command's output
+         * does not start with a stale blank line. */
+        while (c->rlen > 0 &&
+               (c->rbuf[0] == '\r' || c->rbuf[0] == '\n')) {
+            memmove(c->rbuf, c->rbuf + 1, c->rlen - 1);
+            c->rlen--;
+        }
+    } else {
+        c->rlen = 0;
+    }
+}
+
+/* Wait for a marker with seq == want_seq (or ANY when want_seq is 0,
+ * used for drain). 0 found, -100 timeout, -110 dead. */
+static int fsh_wait_marker_locked(NxFshChannel *c, uint64_t want_seq,
+                                  int timeout_ms, char *out, int out_len)
+{
+    uint64_t deadline = nx_time_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1);
+
+    for (;;) {
+        uint64_t seq = 0;
+        int mrc = 0;
+        long off = fsh_find_marker(c->rbuf, c->rlen, &seq, &mrc);
+        if (off >= 0) {
+            /* marker spans from off to (not including) EOL */
+            size_t mlen = 0;
+            const char *m = c->rbuf + off;
+            while (mlen < c->rlen - (size_t)off &&
+                   m[mlen] != '\n' && m[mlen] != '\r' && m[mlen] != '\0')
+                mlen++;
+            if (want_seq == 0 || seq == want_seq) {
+                fsh_consume_locked(c, off, mlen, out, out_len);
+                return mrc;
+            }
+            /* stale marker: consume and keep waiting */
+            fsh_consume_locked(c, off, mlen, NULL, 0);
+        }
+        if (nx_time_ms() >= deadline)
+            return -100;
+        int got = fsh_read_locked(c, NX_FSH_PEEK_MS);
+        if (got < 0)
+            return -110;                   /* child/pipe dead */
+        /* got >= 0: data (1) or idle (0) - loop re-scans the buffer */
+    }
+}
+
+/* Write one line to the child's stdin. 0 ok, -110 dead. */
+static int fsh_write_line_locked(NxFshChannel *c, const char *line)
+{
+    size_t n = strlen(line);
+#ifdef _WIN32
+    DWORD done = 0;
+    const char *p = line;
+    while (n > 0) {
+        if (!WriteFile(c->h_stdin_w, p, (DWORD)n, &done, NULL) || done == 0)
+            return -110;
+        p += done;
+        n -= done;
+    }
+    if (!WriteFile(c->h_stdin_w, "\n", 1, &done, NULL) || done == 0)
+        return -110;
+    return 0;
+#else
+    const char *p = line;
+    while (n > 0) {
+        ssize_t w = write(c->fd_in_w, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -110;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    if (write(c->fd_in_w, "\n", 1) != 1)
+        return -110;
+    return 0;
+#endif
+}
+
+/* ---- public API ---------------------------------------------------- */
+
+int nx_fsh_open(const char *serial)
+{
+    if (!serial || !serial[0]) return -1;
+    fsh_lock();
+    int rc;
+    NxFshChannel *c = fsh_by_serial(serial);
+    if (c) {
+        c->last_use = ++s_fsh_tick;
+        rc = 0;                            /* already open for it */
+    } else {
+        c = fsh_pick_slot();               /* free slot or LRU victim */
+        rc = fsh_spawn_locked(c, serial);
+        if (rc == 0) {
+            c->last_use = ++s_fsh_tick;
+            /* Handshake: prove the channel round-trips before the caller
+             * relies on it (catches "adb connect" lost races early). */
+            uint64_t seq = ++c->seq;
+            char line[NX_FSH_LINE_MAX];
+            nx_snfmt(line, (int)sizeof(line), "echo __NXFSH%llu_0__",
+                     (unsigned long long)seq);
+            int wrc = fsh_write_line_locked(c, line);
+            if (wrc != 0) {
+                fsh_kill_child_locked(c);
+                rc = -1;
+            } else {
+                int mrc = fsh_wait_marker_locked(c, seq, 8000, NULL, 0);
+                if (mrc == -110 || mrc == -100) {
+                    fsh_kill_child_locked(c);
+                    rc = -1;
+                }
+            }
+        }
+    }
+    fsh_unlock();
+    return rc;
+}
+
+int nx_fsh_send(const char *serial, const char *cmd, char *out,
+                int out_len, int timeout_ms)
+{
+    if (out && out_len > 0) out[0] = '\0';
+    if (!serial || !serial[0] || !cmd || !cmd[0]) return -101;
+    if (strchr(cmd, '\n') != NULL) return -101;   /* one line per send */
+    /* Reserve room for the ";echo __NXFSH<seq>_$?__" suffix (up to 44
+     * bytes: 13 tag + 20 seq digits + 11 glue) - a truncated marker
+     * would guarantee a -100 timeout and a channel respawn. */
+    if (strlen(cmd) + 44 >= NX_FSH_LINE_MAX) return -101;
+
+    fsh_lock();
+    int rc;
+    NxFshChannel *c = fsh_by_serial(serial);
+
+    if (!c) {
+        c = fsh_pick_slot();
+        rc = fsh_spawn_locked(c, serial);
+        if (rc != 0) { fsh_unlock(); return -110; }
+        c->last_use = ++s_fsh_tick;
+    } else if (c->desync) {
+        /* Drain a stale marker from a previous timeout (budget 3 s). */
+        int drc = fsh_wait_marker_locked(c, 0, NX_FSH_DRAIN_MS, NULL, 0);
+        if (drc == -110) {
+            fsh_kill_child_locked(c);
+            fsh_unlock();
+            return -110;
+        }
+        if (drc == -100) {
+            /* Still behind: nuke and reopen for a consistent stream. */
+            fsh_kill_child_locked(c);
+            rc = fsh_spawn_locked(c, serial);
+            if (rc != 0) { fsh_unlock(); return -110; }
+        }
+        c->desync = false;
+    }
+    c->last_use = ++s_fsh_tick;
+
+    uint64_t seq = ++c->seq;
+    char line[NX_FSH_LINE_MAX];
+    nx_snfmt(line, (int)sizeof(line), "%s;echo __NXFSH%llu_$?__",
+             cmd, (unsigned long long)seq);
+
+    rc = fsh_write_line_locked(c, line);
+    if (rc != 0) {
+        fsh_kill_child_locked(c);
+        fsh_unlock();
+        return -110;
+    }
+
+    rc = fsh_wait_marker_locked(c, seq, timeout_ms, out, out_len);
+    if (rc == -110) {
+        fsh_kill_child_locked(c);
+    } else if (rc == -100) {
+        c->desync = true;                  /* channel stays open */
+    }
+    fsh_unlock();
+    return rc;
+}
+
+void nx_fsh_close(const char *serial)
+{
+    if (!serial) return;
+    fsh_lock();
+    NxFshChannel *c = fsh_by_serial(serial);
+    if (c)
+        fsh_kill_child_locked(c);
+    fsh_unlock();
+}
+
+void nx_fsh_close_all(void)
+{
+    fsh_lock();
+    for (int i = 0; i < NX_FSH_CHANNELS; i++)
+        if (s_fsh[i].open)
+            fsh_kill_child_locked(&s_fsh[i]);
+    fsh_unlock();
+}
+
+bool nx_fsh_alive(const char *serial)
+{
+    if (!serial || !serial[0]) return false;
+    fsh_lock();
+    bool ok = fsh_by_serial(serial) != NULL;
+    fsh_unlock();
+    return ok;
+}
+
+/* ---- turbo-aware input wrappers ------------------------------------ */
+
+static int nx__t_route(int frc, const char *serial, const char *plain_cmd,
+                       bool *fast_used, bool *fast_rejected)
+{
+    if (fast_used) *fast_used = false;
+    if (fast_rejected) *fast_rejected = false;
+
+    if (frc == 0) {                        /* sendevent delivered */
+        if (fast_used) *fast_used = true;
+        return 0;
+    }
+    if (frc == -100)
+        return -100;                       /* ambiguous: NO fallback */
+    if (frc > 0 && fast_rejected)
+        *fast_rejected = true;             /* guest shell said NO */
+    /* -110 (dead) / guest rc>0 (device broken) / -101: plain path. */
+    return nx__input_rc(nx_adb_shell_serial(serial, plain_cmd, NULL, 0,
+                                            NX_ADB_INPUT_TIMEOUT));
+}
+
+int nx_input_tap_t_serial(const char *serial, int x, int y,
+                          const NxTurboInfo *t, bool *fast_used,
+                          bool *fast_rejected)
+{
+    if (!serial || !serial[0]) return -101;
+    if (fast_used) *fast_used = false;
+    if (fast_rejected) *fast_rejected = false;
+
+    if (t && nx_turbo_ready(t)) {
+        char line[NX_TURBO_CMD_MAX];
+        if (nx_turbo_build_tap(line, sizeof(line), t, x, y, 0) == 0) {
+            int frc = nx_fsh_send(serial, line, NULL, 0,
+                                  NX_ADB_INPUT_TIMEOUT);
+            if (frc == -110) {             /* dead: one reopen + retry */
+                if (nx_fsh_open(serial) == 0)
+                    frc = nx_fsh_send(serial, line, NULL, 0,
+                                      NX_ADB_INPUT_TIMEOUT);
+            }
+            char plain[96];
+            nx_snfmt(plain, (int)sizeof(plain), "input tap %d %d", x, y);
+            return nx__t_route(frc, serial, plain, fast_used, fast_rejected);
+        }
+    }
+    /* no/broken turbo info -> straight to the plain path */
+    return nx_input_tap_serial(serial, x, y);
+}
+
+int nx_input_swipe_t_serial(const char *serial, int x1, int y1,
+                            int x2, int y2, int dur_ms,
+                            const NxTurboInfo *t, bool *fast_used,
+                            bool *fast_rejected)
+{
+    if (!serial || !serial[0]) return -101;
+    if (fast_used) *fast_used = false;
+    if (fast_rejected) *fast_rejected = false;
+
+    if (t && nx_turbo_ready(t)) {
+        char line[NX_TURBO_CMD_MAX];
+        if (nx_turbo_build_swipe(line, sizeof(line), t,
+                                 x1, y1, x2, y2, dur_ms) == 0) {
+            int frc = nx_fsh_send(serial, line, NULL, 0,
+                                  NX_ADB_INPUT_TIMEOUT);
+            if (frc == -110) {
+                if (nx_fsh_open(serial) == 0)
+                    frc = nx_fsh_send(serial, line, NULL, 0,
+                                      NX_ADB_INPUT_TIMEOUT);
+            }
+            char plain[160];
+            nx_snfmt(plain, (int)sizeof(plain),
+                     "input swipe %d %d %d %d %d", x1, y1, x2, y2, dur_ms);
+            return nx__t_route(frc, serial, plain, fast_used, fast_rejected);
+        }
+    }
+    return nx_input_swipe_serial(serial, x1, y1, x2, y2, dur_ms);
+}
+
+int nx_input_key_t_serial(const char *serial, int keycode,
+                          const NxTurboInfo *t, bool *fast_used,
+                          bool *fast_rejected)
+{
+    if (!serial || !serial[0]) return -101;
+    if (fast_used) *fast_used = false;
+    if (fast_rejected) *fast_rejected = false;
+
+    if (t && nx_turbo_ready(t)) {
+        char code[16];
+        if (nx_turbo_build_key(code, sizeof(code), keycode) == 0) {
+            /* 4 sendevent groups with a 39-char device path need up to
+             * 226 bytes - a truncated group could leave a key DOWN
+             * without UP (stuck key), so size 256 and verify. */
+            char line[256];
+            if (nx_snfmt(line, (int)sizeof(line),
+                         "sendevent %s 1 %s 1;sendevent %s 0 0 0;"
+                         "sendevent %s 1 %s 0;sendevent %s 0 0 0",
+                         t->dev, code, t->dev, t->dev, code, t->dev)
+                    >= (int)sizeof(line))
+                return nx_input_key_serial(serial, keycode);  /* plain */
+            int frc = nx_fsh_send(serial, line, NULL, 0,
+                                  NX_ADB_INPUT_TIMEOUT);
+            if (frc == -110) {
+                if (nx_fsh_open(serial) == 0)
+                    frc = nx_fsh_send(serial, line, NULL, 0,
+                                      NX_ADB_INPUT_TIMEOUT);
+            }
+            char plain[64];
+            nx_snfmt(plain, (int)sizeof(plain), "input keyevent %d", keycode);
+            return nx__t_route(frc, serial, plain, fast_used, fast_rejected);
+        }
+    }
+    return nx_input_key_serial(serial, keycode);
+}
+
+/* ------------------------------------------------------------------ */
+/* v3.1 raw screencap -> BMP                                           */
+/* ------------------------------------------------------------------ */
+
+/* ---- UTF-8-safe file helpers ---------------------------------------
+ * Plain fopen() interprets the path in the ANSI codepage on Windows, so
+ * a profile directory with diacritics (C:\Users\Nguyễn\...) breaks
+ * every capture. The v3.0 PNG path already uses CreateFileW for exactly
+ * this reason; these wrappers give the BMP writer the same correctness
+ * while staying plain stdio on POSIX. (-std=gnu11 keeps _wfopen visible
+ * in MinGW; __STRICT_ANSI__ builds would hide it.) */
+static FILE *nx__fopen_utf8(const char *path, const char *mode)
+{
+#ifdef _WIN32
+    wchar_t wpath[NEXUS_MAX_PATH * 2];
+    wchar_t wmode[8];
+    if (nx_utf8_to_utf16(path, wpath, (int)(sizeof(wpath) / sizeof(wpath[0]))) < 0)
+        return NULL;
+    wchar_t *wm = wmode;
+    for (const char *m = mode; *m && wm < wmode + 7; m++)
+        *wm++ = (wchar_t)(unsigned char)*m;
+    *wm = L'\0';
+    return _wfopen(wpath, wmode);
+#else
+    return fopen(path, mode);
+#endif
+}
+
+static void nx__remove_utf8(const char *path)
+{
+#ifdef _WIN32
+    wchar_t wpath[NEXUS_MAX_PATH * 2];
+    if (nx_utf8_to_utf16(path, wpath, (int)(sizeof(wpath) / sizeof(wpath[0]))) == 0)
+        DeleteFileW(wpath);
+#else
+    remove(path);
+#endif
+}
+
+/* Little-endian writers (the BMP headers are LE on every platform). */
+static void bmp_le16(unsigned char *p, unsigned v) { p[0] = (unsigned char)(v & 0xFF); p[1] = (unsigned char)((v >> 8) & 0xFF); }
+static void bmp_le32(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v & 0xFF);
+    p[1] = (unsigned char)((v >> 8) & 0xFF);
+    p[2] = (unsigned char)((v >> 16) & 0xFF);
+    p[3] = (unsigned char)((v >> 24) & 0xFF);
+}
+
+int nx_adb_raw_to_bmp(const unsigned char *raw, long raw_len,
+                      const char *bmp_path)
+{
+    if (!raw || raw_len < 12 || !bmp_path || !bmp_path[0])
+        return -1;
+
+    uint32_t w = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                 ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+    uint32_t h = (uint32_t)raw[4] | ((uint32_t)raw[5] << 8) |
+                 ((uint32_t)raw[6] << 16) | ((uint32_t)raw[7] << 24);
+    uint32_t fmt = (uint32_t)raw[8] | ((uint32_t)raw[9] << 8) |
+                   ((uint32_t)raw[10] << 16) | ((uint32_t)raw[11] << 24);
+
+    if (w == 0 || h == 0 || w > 16384 || h > 16384)
+        return -1;
+
+    int bpp;
+    if (fmt == 1 || fmt == 2)
+        bpp = 4;                            /* RGBA_8888 / RGBX_8888 */
+    else if (fmt == 3)
+        bpp = 2;                            /* RGB_565 */
+    else
+        return -1;                          /* unknown capture format */
+
+    /* Header is 12 bytes (w,h,format) or 16 bytes (+ colorspace). Derive
+     * from the total length so both old and new guests work. */
+    int64_t px = (int64_t)w * (int64_t)h;
+    int64_t need = px * bpp;
+    long hdr;
+    if ((int64_t)raw_len - 12 == need)
+        hdr = 12;
+    else if ((int64_t)raw_len - 16 == need)
+        hdr = 16;
+    else
+        return -1;                          /* truncated / garbage */
+
+    FILE *f = nx__fopen_utf8(bmp_path, "wb");
+    if (!f)
+        return -2;
+
+    /* Row size: 24-bit BGR rows padded to 4 bytes, written bottom-up. */
+    long row = ((long)w * 3 + 3) & ~3L;
+    uint32_t data_sz = (uint32_t)(row * (long)h);
+    uint32_t file_sz = 14 + 40 + data_sz;
+
+    unsigned char bfh[14];
+    bfh[0] = 'B'; bfh[1] = 'M';
+    bmp_le32(bfh + 2, file_sz);
+    bmp_le16(bfh + 6, 0);
+    bmp_le16(bfh + 8, 0);
+    bmp_le32(bfh + 10, 14 + 40);            /* pixel data offset */
+
+    unsigned char bih[40];
+    memset(bih, 0, sizeof(bih));
+    bmp_le32(bih + 0, 40);
+    bmp_le32(bih + 4, w);
+    bmp_le32(bih + 8, h);                   /* positive = bottom-up */
+    bmp_le16(bih + 12, 1);                  /* planes */
+    bmp_le16(bih + 14, 24);                 /* bpp */
+    bmp_le32(bih + 20, data_sz);
+    bmp_le32(bih + 24, 2835);               /* 72 dpi */
+    bmp_le32(bih + 28, 2835);
+
+    int rc = 0;
+    unsigned char *rowbuf = (unsigned char *)calloc(1, (size_t)row);
+    if (!rowbuf ||
+        fwrite(bfh, 1, sizeof(bfh), f) != sizeof(bfh) ||
+        fwrite(bih, 1, sizeof(bih), f) != sizeof(bih)) {
+        rc = -2;
+        goto done;
+    }
+
+    for (long y = (long)h - 1; y >= 0 && rc == 0; y--) {
+        memset(rowbuf, 0, (size_t)row);
+        for (long x = 0; x < (long)w; x++) {
+            const unsigned char *p = raw + hdr + (y * (long)w + x) * bpp;
+            unsigned char *q = rowbuf + x * 3;
+            if (bpp == 4) {
+                q[0] = p[2];                /* B */
+                q[1] = p[1];                /* G */
+                q[2] = p[0];                /* R */
+            } else {
+                /* RGB_565 little-endian */
+                unsigned v565 = (unsigned)p[0] | ((unsigned)p[1] << 8);
+                unsigned r5 = (v565 >> 11) & 0x1F;
+                unsigned g6 = (v565 >> 5) & 0x3F;
+                unsigned b5 = v565 & 0x1F;
+                q[0] = (unsigned char)((b5 << 3) | (b5 >> 2));
+                q[1] = (unsigned char)((g6 << 2) | (g6 >> 4));
+                q[2] = (unsigned char)((r5 << 3) | (r5 >> 2));
+            }
+        }
+        if (fwrite(rowbuf, 1, (size_t)row, f) != (size_t)row)
+            rc = -2;
+    }
+
+done:
+    free(rowbuf);
+    if (fclose(f) != 0 && rc == 0)
+        rc = -2;
+    if (rc != 0)
+        nx__remove_utf8(bmp_path);          /* no half files, ever */
+    return rc;
+}
+
+/* Binary capture: stdout -> temp file, stderr silenced (adb's error text
+ * must not corrupt the pixel stream). Same rc contract as the one-shot
+ * text capture: exit code / -100 timeout / -101 spawn fail. */
+static int nx__spawn_capture_bin(char *const argv[], const char *dest_path,
+                                 long max_bytes, int timeout_ms)
+{
+    if (!argv || !argv[0] || !dest_path) return -101;
+    if (!g_adb_exe[0])
+        (void)nx_adb_init();
+    if (!g_adb_exe[0]) return -101;
+
+    int eff = (timeout_ms > 0) ? timeout_ms : NX_ADB_DEFAULT_TIMEOUT;
+    long cap = (max_bytes > 0) ? max_bytes : (64L * 1024 * 1024);
+
+#ifdef _WIN32
+    /* v3.1.1 design (bugfix): the child's stdout IS dest_path - no temp
+     * file, no self-move. A timeout leaves a partial file which the
+     * caller (nx_adb_screencap_raw_serial) validates and deletes; adb
+     * exit != 0 means the file is garbage and is deleted here. */
+    wchar_t wdest[NEXUS_MAX_PATH * 2];
+    if (nx_utf8_to_utf16(dest_path, wdest,
+                         (int)(sizeof(wdest) / sizeof(wdest[0]))) < 0)
+        return -101;
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = (DWORD)sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    HANDLE hOut = CreateFileW(wdest, GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                              NULL);
+    HANDLE hNul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ |
+                              FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+
+    int rc = -101;
+    HANDLE hProc = NULL, hThread = NULL;
+    do {
+        if (hOut == INVALID_HANDLE_VALUE) break;
+        wchar_t wcmd[NX_ADB_CMDLINE_MAX];
+        if (nx__win_build_cmdline(g_adb_exe, argv, wcmd,
+                                  NX_ADB_CMDLINE_MAX) != 0)
+            break;
+        wchar_t wexe[NEXUS_MAX_PATH];
+        if (nx_utf8_to_utf16(g_adb_exe, wexe, NEXUS_MAX_PATH) < 0) break;
+
+        STARTUPINFOW si;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : NULL;
+        si.hStdOutput = hOut;
+        si.hStdError = (hNul != INVALID_HANDLE_VALUE) ? hNul : hOut;
+
+        PROCESS_INFORMATION pi;
+        memset(&pi, 0, sizeof(pi));
+        if (!CreateProcessW(wexe, wcmd, NULL, NULL, TRUE,
+                            CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+            break;
+        hProc = pi.hProcess;
+        hThread = pi.hThread;
+        CloseHandle(hOut);
+        hOut = INVALID_HANDLE_VALUE;
+
+        DWORD w = WaitForSingleObject(hProc, (DWORD)eff);
+        if (w == WAIT_OBJECT_0) {
+            DWORD ec = 0;
+            rc = GetExitCodeProcess(hProc, &ec) ? (int)ec : -101;
+        } else if (w == WAIT_TIMEOUT) {
+            TerminateProcess(hProc, 1);
+            WaitForSingleObject(hProc, 3000);
+            rc = -100;
+        } else {
+            rc = -101;
+        }
+    } while (0);
+
+    if (hThread) CloseHandle(hThread);
+    if (hProc) CloseHandle(hProc);
+    if (hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut);
+    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+
+    if (rc != 0) {
+        DeleteFileW(wdest);                 /* garbage / partial capture */
+        return rc;
+    }
+
+    /* Size guard: over-budget captures are rejected as bad data. */
+    HANDLE hSz = CreateFileW(wdest, GENERIC_READ, FILE_SHARE_READ, NULL,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    long sz = -1;
+    if (hSz != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER li;
+        if (GetFileSizeEx(hSz, &li) && li.QuadPart > 0 &&
+            li.QuadPart <= (LONGLONG)cap)
+            sz = (long)li.QuadPart;
+        CloseHandle(hSz);
+    }
+    if (sz < 0) {
+        DeleteFileW(wdest);
+        return -1;
+    }
+    return 0;
+
+#else
+    char tmpl[128];
+    snprintf(tmpl, sizeof(tmpl), "/tmp/nexus_bin_%ld_XXXXXX", (long)getpid());
+    int tfd = mkstemp(tmpl);
+    if (tfd < 0) return -101;
+
+    pid_t p = fork();
+    if (p < 0) { close(tfd); unlink(tmpl); return -101; }
+    if (p == 0) {
+        dup2(tfd, 1);
+        int nulfd = open("/dev/null", O_WRONLY);
+        if (nulfd >= 0) dup2(nulfd, 0);
+        if (nulfd >= 0) dup2(nulfd, 2);
+        signal(SIGPIPE, SIG_DFL);
+        execv(g_adb_exe, argv);
+        _exit(127);
+    }
+    close(tfd);
+
+    int st = 0;
+    int rc = -101;
+    uint64_t deadline = nx_time_ms() + (uint64_t)eff;
+    for (;;) {
+        pid_t r = waitpid(p, &st, WNOHANG);
+        if (r == p) {
+            rc = WIFEXITED(st) ? WEXITSTATUS(st) : (128 + WTERMSIG(st));
+            break;
+        }
+        if (r < 0 && errno != EINTR) { rc = -101; break; }
+        if (nx_time_ms() >= deadline) {
+            kill(p, SIGKILL);
+            waitpid(p, &st, 0);
+            rc = -100;
+            break;
+        }
+        nx__sleep_ms(20);
+    }
+
+    if (rc != 0) { unlink(tmpl); return rc; }
+
+    struct stat sb;
+    if (stat(tmpl, &sb) != 0 || sb.st_size <= 0 || sb.st_size > cap) {
+        unlink(tmpl);
+        return -1;
+    }
+    if (rename(tmpl, dest_path) != 0) {
+        /* EXDEV (/tmp on tmpfs, data dir on disk): copy, then unlink. */
+        FILE *in = fopen(tmpl, "rb");
+        FILE *out = fopen(dest_path, "wb");
+        if (!in || !out) {
+            if (in) fclose(in);
+            if (out) fclose(out);
+            unlink(tmpl);
+            return -2;
+        }
+        char cpbuf[65536];
+        size_t n;
+        int crc = 0;
+        while ((n = fread(cpbuf, 1, sizeof(cpbuf), in)) > 0) {
+            if (fwrite(cpbuf, 1, n, out) != n) { crc = -1; break; }
+        }
+        if (fclose(in) != 0) crc = -1;
+        if (fclose(out) != 0) crc = -1;
+        unlink(tmpl);
+        return crc == 0 ? 0 : -2;
+    }
+    return 0;
+#endif
+}
+
+int nx_adb_screencap_raw_serial(const char *serial, const char *bmp_path,
+                                int timeout_ms)
+{
+    if (!serial || !serial[0] || !bmp_path || !bmp_path[0]) return -101;
+
+    /* The raw stream must land in a REAL file (3.7 MB at 1280x720): build
+     * the destination path in <data>/logs and hand it to the capture, then
+     * convert in place. */
+    char dir[NEXUS_MAX_PATH];
+    const char *dd = nx_util_data_dir_raw();
+    if (!dd || !dd[0]) return -101;
+    nx_path_join(dir, sizeof(dir), dd, "logs");
+    nx_mkdir_p(dir);
+
+    char tmp[NEXUS_MAX_PATH];
+    nx_snfmt(tmp, (int)sizeof(tmp), "%s%cscap_%ld.raw",
+             dir,
+#ifdef _WIN32
+             '\\',
+#else
+             '/',
+#endif
+             (long)time(NULL));
+
+    char ser[NX_ADB_SERIAL_MAX];
+    if (strlen(serial) >= sizeof(ser)) return -101;
+    nx_strlcpy(ser, serial, sizeof(ser));
+
+    char *argv[8];
+    int n = 0;
+    argv[n++] = (char *)"adb";
+    argv[n++] = (char *)"-s";
+    argv[n++] = ser;
+    argv[n++] = (char *)"exec-out";
+    argv[n++] = (char *)"screencap";
+    argv[n] = NULL;
+
+    int rc = nx__spawn_capture_bin(argv, tmp, 64L * 1024 * 1024, timeout_ms);
+    if (rc != 0) {
+        remove(tmp);
+        return rc;
+    }
+
+    /* read + convert */
+    FILE *f = nx__fopen_utf8(tmp, "rb");
+    if (!f) { nx__remove_utf8(tmp); return -1; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 64L * 1024 * 1024) {
+        fclose(f);
+        nx__remove_utf8(tmp);
+        return -1;
+    }
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf) { fclose(f); nx__remove_utf8(tmp); return -1; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    nx__remove_utf8(tmp);
+    if ((long)got != sz) { free(buf); return -1; }
+
+    rc = nx_adb_raw_to_bmp(buf, sz, bmp_path);
+    free(buf);
+    return rc;
 }

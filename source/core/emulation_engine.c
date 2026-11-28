@@ -72,6 +72,7 @@ typedef struct {
     int      restart_count;
     double   cpu_usage;
     uint64_t ram_usage_mb;
+    int      turbo_fail;        /* v3.1: fast-path failures this session */
 } NxRuntime;
 
 static NxStore      g_store;
@@ -210,6 +211,13 @@ static void write_pidfile(int id, uint64_t pid)
     if (f) { fputs(buf, f); fclose(f); }
 }
 
+/* v3.1 forward decls: the turbo helpers are defined further down but the
+ * start paths and keep-alive reference them early. */
+static void maybe_turbo_probe(int id);
+static bool turbo_info_of(int id, const char *serial, NxTurboInfo *t);
+static void turbo_note_result(int id, int rc, bool fast_used,
+                              bool fast_rejected);
+
 /* Fill public info from store + runtime (metrics sampled live). */
 static void fill_info(const NxStoredInstance *st, NxRuntime *rt,
                       NexusInstanceInfo *out)
@@ -222,6 +230,12 @@ static void fill_info(const NxStoredInstance *st, NxRuntime *rt,
     out->qmp_port = st->qmp_port;
     nx_strlcpy(out->vm_guid, st->vm_guid, sizeof(out->vm_guid));
     nx_strlcpy(out->guest_ip, st->guest_ip, sizeof(out->guest_ip));
+    /* v3.1 turbo probe cache (persisted; see input_turbo.h) */
+    nx_strlcpy(out->turbo_dev, st->turbo_dev, sizeof(out->turbo_dev));
+    out->turbo_max_x = st->turbo_max_x;
+    out->turbo_max_y = st->turbo_max_y;
+    out->screen_w = st->screen_w;
+    out->screen_h = st->screen_h;
 
     if (rt && rt->pid > 0) {
         /* Sample metrics through a REAL process handle.  Windows needs
@@ -742,6 +756,11 @@ NEXUS_API void nexus_shutdown(void)
 
     nx_watchdog_stop();
 
+    /* v3.1: close the persistent fast-shell adb child (if any) BEFORE
+     * the runtime teardown - it is a host-side child of this process,
+     * not an engine-owned VM, and must never outlive the manager. */
+    nx_fsh_close_all();
+
     LOCK();
     /*
      * Detach from QEMU children: closing the handles (with the job
@@ -815,6 +834,10 @@ NEXUS_API int nexus_create_instance(const NexusInstanceConfig *cfg)
     st->id = g_store.next_id++;
     st->config = *cfg;
     sanitize_config(&st->config);
+    /* v3.1: turbo input defaults ON for NEW instances (CHANGELOG contract).
+     * It is a pure fast path with automatic fallback, so ON can never
+     * break input; "nexus turbo <id> off" turns it off explicitly. */
+    st->config.input_turbo = true;
     st->adb_port = adb;
     st->vnc_port = vnc;
     st->qmp_port = qmp;
@@ -1082,6 +1105,8 @@ static int start_hyperv(int id, NxRuntime *rt)
                 rt3->adb_ready = true;
             }
             UNLOCK();
+            /* v3.1: warm the fast input path right after ADB is up. */
+            maybe_turbo_probe(id);
         } else {
             engine_event_log(id, NEXUS_LOG_WARN,
                 "ADB endpoint not found yet - after Android boots run: "
@@ -1324,6 +1349,9 @@ NEXUS_API int nexus_start_instance(int id)
                 rt2->adb_ready = true;
             }
             UNLOCK();
+            /* v3.1: probe the touchscreen right after ADB is up so the
+             * fast input path is warm before the first tap. */
+            maybe_turbo_probe(id);
         }
     }
 
@@ -1786,6 +1814,20 @@ NEXUS_API int nexus_keep_alive_now(int id)
     if (rt) rt->last_keep_alive = time(NULL);
     UNLOCK();
     if (!ready) return -1;
+
+    /* v3.1: keep-alive rides the turbo path when available - it is the
+     * highest-frequency background writer on a treo farm. */
+    {
+        NxTurboInfo t;
+        if (turbo_info_of(id, serial, &t)) {
+            bool fast_used = false, fast_rejected = false;
+            int rc = nx_input_swipe_t_serial(serial, 640, 360, 642, 360,
+                                             300, &t, &fast_used,
+                                             &fast_rejected);
+            turbo_note_result(id, rc, fast_used, fast_rejected);
+            return rc;
+        }
+    }
     return nx_input_keep_alive_serial(serial, 0);
 }
 
@@ -2107,13 +2149,162 @@ static int input_serial_for(int id, const char *macro_line,
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* v3.1 input turbo: cache lookup, failure tracking, probing           */
+/* ------------------------------------------------------------------ */
+
+/* Snapshot of the persisted turbo cache for `serial`'s instance.
+ * Returns false when turbo is off or not probed (plain path). The
+ * serial is only used for a sanity match - the store owns the data. */
+static bool turbo_info_of(int id, const char *serial, NxTurboInfo *t)
+{
+    (void)serial;
+    memset(t, 0, sizeof(*t));
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    if (!st || !rt || !st->config.input_turbo || rt->turbo_fail >= 3) {
+        UNLOCK();
+        return false;
+    }
+    nx_strlcpy(t->dev, st->turbo_dev, NX_TURBO_DEV_MAX);
+    t->max_x = st->turbo_max_x;
+    t->max_y = st->turbo_max_y;
+    t->screen_w = st->screen_w;
+    t->screen_h = st->screen_h;
+    t->valid = st->turbo_dev[0] != '\0';
+    UNLOCK();
+    return nx_turbo_ready(t);
+}
+
+/* Session failure accounting (v3.1.1 semantics, matches the docs):
+ *   - fast path delivered (rc==0, fast_used)      -> reset the counter
+ *   - GUEST rejected sendevent (fast_rejected)    -> count it; 3 in a
+ *     row disable turbo for the session AND clear the persisted probe
+ *     cache (the device path is genuinely unusable)
+ *   - transport trouble (-100 timeout, -110 dead, plain-path failure,
+ *     turbo not applicable)                        -> NEUTRAL. A busy
+ *     guest or a flaky adb server must never disable turbo - that was
+ *     the v3.1.0 bug: three slow keep-alives wiped the probe cache. */
+static void turbo_note_result(int id, int rc, bool fast_used,
+                              bool fast_rejected)
+{
+    bool reset = (rc == 0 && fast_used);
+    bool count = fast_rejected;
+    if (!reset && !count)
+        return;                            /* neutral outcome */
+
+    bool drop = false;
+    LOCK();
+    NxRuntime *rt = rt_find(id);
+    if (rt) {
+        if (reset)
+            rt->turbo_fail = 0;
+        else {
+            rt->turbo_fail++;
+            drop = rt->turbo_fail >= 3;
+        }
+    }
+    UNLOCK();
+
+    if (drop) {
+        LOCK();
+        NxStoredInstance *st = nx_store_find(&g_store, id);
+        if (st && st->turbo_dev[0]) {
+            st->turbo_dev[0] = '\0';
+            st->turbo_max_x = st->turbo_max_y = 0;
+            nx_store_save(&g_store);
+        }
+        UNLOCK();
+        engine_event_log(id, NEXUS_LOG_WARN,
+                         "turbo input disabled for this session "
+                         "(guest rejected sendevent 3x) - using 'input'");
+    }
+}
+
+/* Probe the guest's touchscreen (getevent -pl) and screen size (wm size)
+ * over the fast-shell channel, persist the cache. Best effort: failures
+ * leave the previous cache untouched; wm size failing is fine (identity
+ * scaling is the Android-x86 norm - see input_turbo.h). */
+/* v3.1 turbo probe buffer: "getevent -pl" on a device with ~12 input
+ * devices prints 4-8 KB; 16 KB leaves headroom. */
+#define NX_FSH_PROBE_OUT 16384
+
+static void turbo_probe(int id, const char *serial)
+{
+    char out[NX_FSH_PROBE_OUT];
+    NxTurboInfo t;
+
+    if (nx_fsh_send(serial, NX_TURBO_CMD_GETEVENT, out, (int)sizeof(out),
+                    12000) != 0)
+        return;
+    if (nx_turbo_parse_getevent(out, &t) != 0) {
+        engine_event_log(id, NEXUS_LOG_INFO,
+                         "turbo probe: no multitouch device found");
+        return;
+    }
+
+    int w = 0, h = 0;
+    if (nx_fsh_send(serial, NX_TURBO_CMD_WMSIZE, out, (int)sizeof(out),
+                    8000) == 0)
+        (void)nx_turbo_parse_wm_size(out, &w, &h);   /* optional */
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (st) {
+        nx_strlcpy(st->turbo_dev, t.dev, sizeof(st->turbo_dev));
+        st->turbo_max_x = t.max_x;
+        st->turbo_max_y = t.max_y;
+        if (w > 0 && h > 0) {
+            st->screen_w = w;
+            st->screen_h = h;
+        }
+        nx_store_save(&g_store);
+    }
+    NxRuntime *rt = rt_find(id);
+    if (rt) rt->turbo_fail = 0;
+    UNLOCK();
+
+    {
+        char msg[160];
+        nx_snfmt(msg, sizeof(msg),
+                 "turbo input ready: %s (max %dx%d, screen %dx%d)",
+                 t.dev, t.max_x, t.max_y, w, h);
+        engine_event_log(id, NEXUS_LOG_INFO, msg);
+    }
+}
+
+/* Post-start hook: probe when turbo is configured for the instance. */
+static void maybe_turbo_probe(int id)
+{
+    char serial[64];
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    NxRuntime *rt = rt_find(id);
+    bool want = st && st->config.input_turbo && st->config.enable_adb &&
+                rt && rt->adb_ready;
+    if (want) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
+    UNLOCK();
+    if (want)
+        turbo_probe(id, serial);
+}
+
 NEXUS_API int nexus_input_tap(int id, int x, int y)
 {
     char serial[64];
     char ml[64];
+    NxTurboInfo t;
+    bool turbo_on;
     nx_snfmt(ml, sizeof(ml), "tap %d %d", x, y);
     if (input_serial_for(id, ml, serial, (int)sizeof(serial)) != 0) return -1;
-    return nx_input_tap_serial(serial, x, y);
+    turbo_on = turbo_info_of(id, serial, &t);
+    if (!turbo_on) return nx_input_tap_serial(serial, x, y);
+
+    bool fast_used = false, fast_rejected = false;
+    int rc = nx_input_tap_t_serial(serial, x, y, &t, &fast_used,
+                                   &fast_rejected);
+    turbo_note_result(id, rc, fast_used, fast_rejected);
+    return rc;
 }
 
 NEXUS_API int nexus_input_swipe(int id, int x1, int y1, int x2, int y2,
@@ -2121,18 +2312,37 @@ NEXUS_API int nexus_input_swipe(int id, int x1, int y1, int x2, int y2,
 {
     char serial[64];
     char ml[96];
+    NxTurboInfo t;
+    bool turbo_on;
     nx_snfmt(ml, sizeof(ml), "swipe %d %d %d %d %d", x1, y1, x2, y2, dur_ms);
     if (input_serial_for(id, ml, serial, (int)sizeof(serial)) != 0) return -1;
-    return nx_input_swipe_serial(serial, x1, y1, x2, y2, dur_ms);
+    turbo_on = turbo_info_of(id, serial, &t);
+    if (!turbo_on)
+        return nx_input_swipe_serial(serial, x1, y1, x2, y2, dur_ms);
+
+    bool fast_used = false, fast_rejected = false;
+    int rc = nx_input_swipe_t_serial(serial, x1, y1, x2, y2, dur_ms,
+                                     &t, &fast_used, &fast_rejected);
+    turbo_note_result(id, rc, fast_used, fast_rejected);
+    return rc;
 }
 
 NEXUS_API int nexus_input_key(int id, int keycode)
 {
     char serial[64];
     char ml[48];
+    NxTurboInfo t;
+    bool turbo_on;
     nx_snfmt(ml, sizeof(ml), "key %d", keycode);
     if (input_serial_for(id, ml, serial, (int)sizeof(serial)) != 0) return -1;
-    return nx_input_key_serial(serial, keycode);
+    turbo_on = turbo_info_of(id, serial, &t);
+    if (!turbo_on) return nx_input_key_serial(serial, keycode);
+
+    bool fast_used = false, fast_rejected = false;
+    int rc = nx_input_key_t_serial(serial, keycode, &t, &fast_used,
+                                   &fast_rejected);
+    turbo_note_result(id, rc, fast_used, fast_rejected);
+    return rc;
 }
 
 NEXUS_API int nexus_input_text(int id, const char *text)
@@ -2215,7 +2425,97 @@ NEXUS_API int nexus_macro_play(int id, const char *macro_name, int repeat)
     if (ready) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
     UNLOCK();
     if (!ready) return -1;
+
+    /* v3.1: macro playback over the turbo path (the biggest win: a 50
+     * event macro drops from ~20 s of app_process spawns to ~1-2 s). */
+    {
+        NxTurboInfo t;
+        if (turbo_info_of(id, serial, &t))
+            return nx_macro_play_t_serial(serial, macro_name, repeat, &t);
+    }
     return nx_macro_play_serial(serial, macro_name, repeat);
+}
+
+/* ------------------------------------------------------------------ */
+/* v3.1 turbo input API + fast screenshot                              */
+/* ------------------------------------------------------------------ */
+
+NEXUS_API int nexus_set_turbo(int id, int enabled)
+{
+    if (!g_initialized) return -1;
+    if (enabled != 0 && enabled != 1) return -1;
+
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    if (!st) { UNLOCK(); return -1; }
+    st->config.input_turbo = (enabled != 0);
+    bool clear = enabled == 0;
+    if (clear) {
+        /* Off: drop the probe cache too - a later 'turbo on' re-probes
+         * instead of trusting a possibly stale device path. */
+        st->turbo_dev[0] = '\0';
+        st->turbo_max_x = st->turbo_max_y = 0;
+    }
+    nx_store_save(&g_store);
+    NxRuntime *rt = rt_find(id);         /* still under the same LOCK() */
+    if (rt) rt->turbo_fail = 0;
+    UNLOCK();
+
+    engine_event_log(id, NEXUS_LOG_INFO, enabled
+                     ? "turbo input enabled (sendevent fast path)"
+                     : "turbo input disabled");
+
+    /* Enabling on a running instance: probe right away so the fast
+     * path is live for the very next input. */
+    if (enabled)
+        maybe_turbo_probe(id);
+    return 0;
+}
+
+NEXUS_API int nexus_get_turbo(int id)
+{
+    if (!g_initialized) return -1;
+    LOCK();
+    NxStoredInstance *st = nx_store_find(&g_store, id);
+    int rc = st ? (st->config.input_turbo ? 1 : 0) : -1;
+    UNLOCK();
+    return rc;
+}
+
+NEXUS_API int nexus_screenshot_fast(int id, const char *bmp_path)
+{
+    if (!g_initialized || !bmp_path || !bmp_path[0]) return -1;
+
+    if (ensure_adb(id) != 0) {
+        LOCK();
+        NxRuntime *rt = rt_find(id);
+        if (rt)
+            nx_strlcpy(rt->last_error, "adb not available",
+                       sizeof(rt->last_error));
+        UNLOCK();
+        return -1;
+    }
+
+    LOCK();
+    NxRuntime *rt = rt_find(id);
+    char serial[64];
+    bool ready = rt && rt->adb_ready;
+    if (ready) nx_strlcpy(serial, rt->adb_serial, sizeof(serial));
+    UNLOCK();
+    if (!ready) return -1;
+
+    int rc = nx_adb_screencap_raw_serial(serial, bmp_path, 15000);
+    if (rc != 0) {
+        char msg[NEXUS_MAX_ERR];
+        nx_snfmt(msg, sizeof(msg),
+                 "fast screenshot failed (adb rc=%d)", rc);
+        LOCK();
+        rt = rt_find(id);
+        if (rt) nx_strlcpy(rt->last_error, msg, sizeof(rt->last_error));
+        UNLOCK();
+        return -1;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */

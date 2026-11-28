@@ -32,6 +32,10 @@ typedef struct {
     bool                 install_pending;   /* boot ISO once to install  */
     char                 vm_guid[48];       /* Hyper-V VMId, "" if none  */
     char                 guest_ip[64];      /* last known guest IP (HV)  */
+    /* v3.1 turbo probe cache ("" = not probed; refreshed after start)   */
+    char                 turbo_dev[NX_TURBO_DEV_MAX];
+    int                  turbo_max_x, turbo_max_y;
+    int                  screen_w, screen_h;
 } NxStoredInstance;
 
 typedef struct {

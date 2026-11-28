@@ -36,6 +36,10 @@
  *   - Status bar: "guest ip: <ip>" while a Hyper-V instance with a
  *     discovered guest IP is selected.
  *
+ * v3.1 (smoothness): adaptive refresh timer - 1.2 s ticks while any VM
+ *   is RUNNING, 4 s when idle (initial arm 1.5 s); the row diff logic
+ *   itself is unchanged.
+ *
  * Rules honored:
  *   - C11 + plain Win32, ANSI (A-suffix) APIs everywhere.
  *   - Only the public nexus_* API + util.h helpers; no engine internals.
@@ -57,6 +61,7 @@
 
 #include <string.h>                /* memset / memcpy / strcmp            */
 #include <stdlib.h>                /* atoi                                */
+#include <stdio.h>                 /* fopen (bootstrap trace log)         */
 
 #include "nexus_core.h"
 #include "util.h"
@@ -95,7 +100,7 @@
 #define IDB_HYPERV_ENABLE 1016    /* elevated feature enablement (UAC)   */
 
 #define IDC_LIST       1100        /* instance ListView                   */
-#define IDT_REFRESH    2001        /* 2 s refresh timer                   */
+#define IDT_REFRESH    2001        /* adaptive refresh timer (v3.1)       */
 
 /* main window metrics */
 #define NEXUS_MAIN_W   980
@@ -173,6 +178,68 @@ static int   g_dlg_ok;                     /* user pressed Create/Clone    */
 static char  g_dlg_name[NEXUS_MAX_NAME];   /* validated result name        */
 static char  g_dlg_default_name[NEXUS_MAX_NAME];
 static HWND  g_ctl[CTL_COUNT];             /* control table (spec req.)    */
+
+/* ---- v3.1 background engine init (fixes "open shows nothing") ------- */
+#define NEXUS_WM_INITDONE  (WM_APP + 1)    /* wParam: 1 ok / 0 failed      */
+#define NEXUS_WM_ASYNCDONE (WM_APP + 2)    /* doctor / hyperv report ready */
+
+static volatile LONG g_engine_ready = 0;   /* set when nexus_init() ok     */
+static volatile LONG g_init_result = 0;    /* 0 running / 1 ok / 2 failed
+                                            * (set by the thread itself so
+                                            * WM_DESTROY works even when the
+                                            * posted message was lost)      */
+static HANDLE  g_init_thread = NULL;       /* background init thread       */
+static HANDLE  g_async_thread = NULL;      /* v3.1.1: report worker (joined
+                                            * at exit so nexus_shutdown()
+                                            * never races a PowerShell call)*/
+
+/* ---- v3.1 async report worker (Doctor / Hyper-V status) ------------- */
+/* Both run multiple PowerShell probes (seconds each). Running them on the
+ * GUI thread froze the whole window for 5-15 s - now a worker fills this
+ * struct and posts NEXUS_WM_ASYNCDONE; the GUI thread shows the box. */
+enum { GUI_ASYNC_DOCTOR = 0, GUI_ASYNC_HVSTATUS = 1 };
+typedef struct {
+    int  kind;
+    int  rc;
+    char buf[8192];
+} GuiAsync;
+static GuiAsync          g_async;
+static volatile LONG     g_async_busy = 0;
+
+/* ---- v3.1 bootstrap trace ------------------------------------------ */
+/* Millisecond-stamped steps into <data>/logs/gui-boot.log. If a user ever
+ * reports "it does not open" again, this file says exactly where it
+ * stopped (window creation, engine init, first refresh). */
+static uint64_t g_boot_ms = 0;
+static void gui_boot_log(const char *step)
+{
+    char dir[NEXUS_MAX_PATH];
+    const char *dd = nx_util_data_dir_raw();
+    if (!dd || !dd[0]) {
+        /* v3.1 runs BEFORE nexus_init(), so the data dir may not exist
+         * yet - create it (idempotent) or the early boot steps this log
+         * exists for would be silently dropped. */
+        if (nx_util_init_data_dir() != 0)
+            return;
+        dd = nx_util_data_dir_raw();
+        if (!dd || !dd[0])
+            return;
+    }
+    nx_path_join(dir, (int)sizeof(dir), dd, "logs");
+    nx_mkdir_p(dir);
+    char path[NEXUS_MAX_PATH];
+    nx_path_join(path, (int)sizeof(path), dir, "gui-boot.log");
+    FILE *f = fopen(path, "a");
+    if (!f)
+        return;
+    uint64_t now = nx_time_ms();
+    if (g_boot_ms == 0)
+        g_boot_ms = now;
+    fprintf(f, "[%6llu.%03llu s] %s\n",
+            (unsigned long long)((now - g_boot_ms) / 1000),
+            (unsigned long long)((now - g_boot_ms) % 1000), step);
+    fclose(f);
+}
 
 /* ------------------------------------------------------------------ */
 /* Static tables                                                       */
@@ -452,6 +519,68 @@ static int selected_id(void)
  * The engine call is safe on the WM_TIMER path: nexus_list_instances()
  * only walks an in-memory array; it never blocks on I/O.
  */
+/* ------------------------------------------------------------------ */
+/* v3.1 background engine init + async report workers                  */
+/* ------------------------------------------------------------------ */
+
+static DWORD WINAPI gui_init_thread(LPVOID param)
+{
+    (void)param;
+    gui_boot_log("engine init: nexus_init() start");
+    int rc = nexus_init();
+    gui_boot_log(rc == 0 ? "engine init: ok"
+                         : "engine init: FAILED");
+    /* Record the verdict DIRECTLY (not via the window message): if the
+     * user already closed the window the posted message is lost, but
+     * WM_DESTROY still needs to know whether nexus_shutdown() must run. */
+    InterlockedExchange(&g_init_result, rc == 0 ? 1 : 2);
+    if (g_hwnd_main)
+        PostMessageA(g_hwnd_main, NEXUS_WM_INITDONE,
+                     (WPARAM)(rc == 0 ? 1 : 0), 0);
+    return 0;
+}
+
+static DWORD WINAPI gui_async_thread(LPVOID param)
+{
+    (void)param;
+    if (g_async.kind == GUI_ASYNC_DOCTOR) {
+        g_async.rc = nexus_doctor(g_async.buf, (int)sizeof(g_async.buf));
+    } else {
+        g_async.rc = nexus_hyperv_status(g_async.buf,
+                                         (int)sizeof(g_async.buf));
+    }
+    if (g_hwnd_main)
+        PostMessageA(g_hwnd_main, NEXUS_WM_ASYNCDONE, 0, 0);
+    else
+        InterlockedExchange(&g_async_busy, 0);
+    return 0;
+}
+
+/* Fire-and-forget a report worker. Returns false when one is already
+ * running (buttons show a status hint instead of stacking work). */
+static bool gui_async_start(int kind)
+{
+    if (InterlockedExchange(&g_async_busy, 1) != 0)
+        return false;
+    g_async.kind = kind;
+    g_async.buf[0] = '\0';
+    g_async.rc = 0;
+    /* Keep the handle: WM_DESTROY joins it so nexus_shutdown() can never
+     * race an in-flight doctor/PowerShell probe. A previous worker that
+     * already finished is simply reaped here. */
+    if (g_async_thread) {
+        WaitForSingleObject(g_async_thread, 0);   /* reap if done */
+        CloseHandle(g_async_thread);
+        g_async_thread = NULL;
+    }
+    g_async_thread = CreateThread(NULL, 0, gui_async_thread, NULL, 0, NULL);
+    if (!g_async_thread) {
+        InterlockedExchange(&g_async_busy, 0);
+        return false;
+    }
+    return true;
+}
+
 static void refresh_list(void)
 {
     NexusInstanceInfo infos[NEXUS_MAX_INSTANCES];
@@ -1303,22 +1432,16 @@ static void on_btn_stop_all(HWND hwnd)
 
 static void on_btn_doctor(HWND hwnd)
 {
-    static char report[8192];                    /* static: big buffer    */
-    int rc = nexus_doctor(report, (int)sizeof(report));
-    /* Icon parity with the CLI exit code: QEMU tools are only REQUIRED
-     * when new instances default to the QEMU backend. With the Hyper-V
-     * default a missing QEMU is a note in the report, not a warning -
-     * hyper-v instances never spawn it. */
-    bool qemu_missing = (rc & 0x3) != 0x3;
-    bool fatal = qemu_missing &&
-                 nexus_get_default_backend() != NEXUS_BACKEND_HYPERV;
-
-    if (report[0] == '\0') {
-        nx_snfmt(report, (int)sizeof(report),
-                 "Doctor completed with no report (rc=%d).", rc);
+    /* v3.1: the doctor runs several probes (tool scan, PowerShell on
+     * Windows) - off the GUI thread so the window stays responsive. */
+    (void)hwnd;
+    if (!gui_async_start(GUI_ASYNC_DOCTOR)) {
+        if (g_hwnd_status)
+            SetWindowTextA(g_hwnd_status,
+                           "Doctor is already running...");
+    } else if (g_hwnd_status) {
+        SetWindowTextA(g_hwnd_status, "Running doctor...");
     }
-    MessageBoxA(hwnd, report, "Nexus Doctor",
-                fatal ? MB_ICONWARNING : MB_ICONINFORMATION);
 }
 
 /* v3: open the instance console. Hyper-V -> the engine spawns vmconnect;
@@ -1406,14 +1529,15 @@ static void on_btn_eject_iso(HWND hwnd)
  * vmconnect, switch, edition). Same pattern as the Doctor action. */
 static void on_btn_hyperv_status(HWND hwnd)
 {
-    static char report[8192];                 /* static: big buffer      */
-    int rc = nexus_hyperv_status(report, (int)sizeof(report));
-
-    if (report[0] == '\0') {
-        nx_snfmt(report, (int)sizeof(report),
-                 "Hyper-V status check produced no report (rc=%d).", rc);
+    /* v3.1: several PowerShell probes - run off the GUI thread. */
+    (void)hwnd;
+    if (!gui_async_start(GUI_ASYNC_HVSTATUS)) {
+        if (g_hwnd_status)
+            SetWindowTextA(g_hwnd_status,
+                           "Hyper-V check is already running...");
+    } else if (g_hwnd_status) {
+        SetWindowTextA(g_hwnd_status, "Checking Hyper-V environment...");
     }
-    MessageBoxA(hwnd, report, "Hyper-V Status", MB_OK | MB_ICONINFORMATION);
 }
 
 /* v3: launch the elevated Hyper-V enablement (UAC prompt; a reboot is
@@ -1456,7 +1580,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg,
         if (build_main_controls(hwnd) != 0) {
             return -1;                 /* abort creation: no list, no GUI */
         }
-        refresh_list();                /* first fill (engine already init) */
+        /* v3.1: the engine may still be initializing in the background
+         * (window shows instantly); NEXUS_WM_INITDONE does the first
+         * fill. A pre-ready refresh would just render an empty list. */
+        if (g_engine_ready)
+            refresh_list();
         return 0;
 
     case WM_SIZE: {
@@ -1478,12 +1606,40 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg,
 
     case WM_TIMER:
         if ((UINT_PTR)wParam == (UINT_PTR)IDT_REFRESH) {
+            int i, running = 0;
+
             refresh_list();            /* in-memory engine call: cheap    */
+
+            /* v3.1: adaptive refresh — snappier while VMs run, idle-friendly
+             * otherwise. The shadow rows carry the state text filled from
+             * k_state_names[], so comparing a row against the RUNNING entry
+             * is the NEXUS_STATE_RUNNING test. SetTimer on an id that is
+             * already armed merely re-arms it, so re-arming every tick
+             * leaks nothing. */
+            for (i = 0; i < g_shadow_count; i++) {
+                if (strcmp(g_shadow[i].state,
+                           k_state_names[NEXUS_STATE_RUNNING]) == 0) {
+                    running = 1;
+                    break;
+                }
+            }
+            SetTimer(hwnd, IDT_REFRESH, running ? 1200 : 4000, NULL);
         }
         return 0;
 
     case WM_COMMAND: {
         int id = (int)LOWORD(wParam);
+
+        /* v3.1: every engine action waits for the background init. The
+         * Hyper-V environment buttons stay available - they are pure
+         * PowerShell probes that do not touch engine state. */
+        if (!g_engine_ready &&
+            id != IDB_HYPERV_STATUS && id != IDB_HYPERV_ENABLE) {
+            if (g_hwnd_status)
+                SetWindowTextA(g_hwnd_status,
+                               "Engine is still starting - one moment...");
+            return 0;
+        }
 
         switch (id) {
         case IDB_NEW:           on_btn_new(hwnd);           break;
@@ -1578,8 +1734,79 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg,
         return 0;
     }
 
+    case NEXUS_WM_INITDONE: {
+        if (wParam == 1) {
+            InterlockedExchange(&g_engine_ready, 1);
+            gui_boot_log("engine ready: UI actions enabled");
+            if (g_hwnd_status) {
+                char txt[96];
+                int n = nexus_instance_count();
+                nx_snfmt(txt, (int)sizeof(txt),
+                         "Engine ready - %d instance%s loaded.",
+                         n, (n == 1) ? "" : "s");
+                SetWindowTextA(g_hwnd_status, txt);
+            }
+            refresh_list();
+        } else {
+            gui_boot_log("engine ready: FAILED - actions stay disabled");
+            MessageBoxA(hwnd,
+                        "Failed to initialize the Nexus engine.\n"
+                        "Check the data directory permissions, then open\n"
+                        "this window again. Details: <data>\\logs\\engine.log",
+                        NEXUS_APP_NAME, MB_ICONERROR);
+            if (g_hwnd_status)
+                SetWindowTextA(g_hwnd_status,
+                               "Engine failed to start - see logs.");
+        }
+        return 0;
+    }
+
+    case NEXUS_WM_ASYNCDONE: {
+        /* Doctor / Hyper-V status finished off-thread: show it now. */
+        char *rep = g_async.buf;
+        if (rep[0] == '\0')
+            nx_snfmt(rep, (int)sizeof(g_async.buf),
+                     "No report produced (rc=%d).", g_async.rc);
+        if (g_async.kind == GUI_ASYNC_DOCTOR) {
+            bool qemu_missing = (g_async.rc & 0x3) != 0x3;
+            bool fatal = qemu_missing &&
+                         nexus_get_default_backend() != NEXUS_BACKEND_HYPERV;
+            MessageBoxA(hwnd, rep, "Nexus Doctor",
+                        fatal ? MB_ICONWARNING : MB_ICONINFORMATION);
+        } else {
+            MessageBoxA(hwnd, rep, "Hyper-V Status",
+                        MB_OK | MB_ICONINFORMATION);
+        }
+        InterlockedExchange(&g_async_busy, 0);
+        return 0;
+    }
+
     case WM_DESTROY:
         KillTimer(hwnd, IDT_REFRESH);
+
+        /* v3.1: the engine init may still be running (user closed during
+         * the first seconds). Join it first - nexus_shutdown() must never
+         * race nexus_init(). All engine-internal probes are time-bounded
+         * (PowerShell 20 s worst case), so 30 s covers even a pathological
+         * machine; after the join the thread has ALWAYS set g_init_result.
+         * Detached QEMU children survive (engine design). */
+        if (g_init_thread) {
+            WaitForSingleObject(g_init_thread, 30000);
+            CloseHandle(g_init_thread);
+            g_init_thread = NULL;
+        }
+        /* The async report worker too: nexus_shutdown() below must not
+         * race its in-flight PowerShell probe. */
+        if (g_async_thread) {
+            WaitForSingleObject(g_async_thread, 25000);
+            CloseHandle(g_async_thread);
+            g_async_thread = NULL;
+        }
+        if (g_engine_ready || g_init_result == 1) {
+            gui_boot_log("shutting engine down");
+            nexus_shutdown();
+        }
+        gui_boot_log("window destroyed");
         g_hwnd_main = NULL;
         PostQuitMessage(0);
         return 0;
@@ -1603,6 +1830,8 @@ int gui_run(HINSTANCE hInstance)
     char title[96];
 
     g_hInst = hInstance;
+    g_boot_ms = 0;
+    gui_boot_log("gui_run: start (window-first boot, v3.1)");
     g_hwnd_main = NULL;
     g_hwnd_list = NULL;
     g_hwnd_status = NULL;
@@ -1693,9 +1922,27 @@ int gui_run(HINSTANCE hInstance)
 
     ShowWindow(g_hwnd_main, SW_SHOW);
     UpdateWindow(g_hwnd_main);
+    gui_boot_log("main window shown");
 
-    /* 2 s refresh timer; WM_TIMER only diffs the changed cells. */
-    SetTimer(g_hwnd_main, IDT_REFRESH, 2000, NULL);
+    /* v3.1: engine init OFF the UI path. The window is up; actions stay
+     * guarded (WM_COMMAND) until NEXUS_WM_INITDONE arrives. If the
+     * thread cannot even be created, fail LOUDLY instead of silently
+     * showing a dead UI - that is the v3.0 bug this rewrites. */
+    if (!g_engine_ready && g_init_thread == NULL) {
+        if (g_hwnd_status)
+            SetWindowTextA(g_hwnd_status, "Initializing engine...");
+        g_init_thread = CreateThread(NULL, 0, gui_init_thread, NULL, 0, NULL);
+        if (!g_init_thread) {
+            MessageBoxA(g_hwnd_main,
+                        "Failed to start the engine worker thread.",
+                        NEXUS_APP_NAME, MB_ICONERROR);
+        }
+    }
+
+    /* v3.1: initial 1.5 s arm; WM_TIMER re-arms itself adaptively (1.2 s
+     * while any VM is RUNNING, 4 s when idle) and only diffs the changed
+     * cells. */
+    SetTimer(g_hwnd_main, IDT_REFRESH, 1500, NULL);
 
     /* --- message loop --- */
     while ((gm = GetMessageA(&msg, NULL, 0, 0)) > 0) {
@@ -1703,6 +1950,7 @@ int gui_run(HINSTANCE hInstance)
         DispatchMessageA(&msg);
     }
     rc = (gm == -1) ? 1 : (int)msg.wParam;
+    gui_boot_log("message loop ended");
 
     gui_cleanup_gdi();
     return rc;

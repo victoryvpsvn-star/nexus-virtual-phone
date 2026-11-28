@@ -78,6 +78,81 @@ int nx_input_keep_alive_serial(const char *serial, int action);
 int nx_adb_screencap_serial(const char *serial, const char *png_path,
                             int timeout_ms);
 
+/* ---- v3.1 FAST screenshot (raw RGBA -> host-side BMP) ---------------
+ * "adb exec-out screencap" WITHOUT -p skips the guest-side PNG encode
+ * (100-300 ms of guest CPU per frame). The raw stream is a 12/16-byte
+ * header (w, h, format[, colorspace]) followed by RGBA/RGBX pixels; the
+ * correct header size is derived from the total byte count. The host
+ * writes a 24-bit BMP (BITMAPFILEHEADER + BITMAPINFOHEADER, bottom-up
+ * rows, 4-byte padding). File only on success. Same rc contract as
+ * nx_adb_screencap_serial. */
+int nx_adb_screencap_raw_serial(const char *serial, const char *bmp_path,
+                                int timeout_ms);
+
+/* Convert a captured raw screencap buffer into a BMP file (pure helper,
+ * unit-tested without adb). raw/raw_len = full exec-out output. Formats
+ * accepted: 1 = RGBA_8888, 2 = RGBX_8888 (4 bytes/px), 3 = RGB_565
+ * (2 bytes/px). 0 ok, -1 bad header/size, -2 write failed. */
+int nx_adb_raw_to_bmp(const unsigned char *raw, long raw_len,
+                      const char *bmp_path);
+
+/* ---- v3.1 FAST shell channel (persistent interactive adb shell) ------
+ * ONE "adb -s <serial> shell" spawn serves N commands: the engine (and
+ * macro playback, keep-alive, turbo input) writes command lines to the
+ * child's stdin and reads until a marker line, instead of paying a full
+ * adb.exe spawn + connection setup per event. One channel lives at a
+ * time; opening a serial closes the previous one automatically. All
+ * calls are serialized by an internal mutex and are safe from engine,
+ * watchdog and CLI threads. Transport failures NEVER fall back
+ * internally - callers receive -110 and decide (nx_adb_shell_serial is
+ * the documented fallback). */
+int  nx_fsh_open(const char *serial);   /* 0 ok, -1 spawn/handshake fail */
+/* Run cmd, capture output (until marker) into out (may be NULL). The
+ * marker also carries the shell's $? for the command: rc 0 ok, -110
+ * channel dead (caller: fall back + treat serial as disconnected),
+ * -100 timeout (channel stays open), -101 bad args, -1 other. */
+int  nx_fsh_send(const char *serial, const char *cmd, char *out,
+                 int out_len, int timeout_ms);
+void nx_fsh_close(const char *serial);  /* close if it matches          */
+void nx_fsh_close_all(void);            /* engine shutdown             */
+bool nx_fsh_alive(const char *serial);
+
+/* ---- v3.1 turbo-aware input -----------------------------------------
+ * Same contract as the *_serial variants, but when t is a probed,
+ * ready turbo info the event rides the sendevent fast path over the
+ * fast-shell channel (ONE round trip, no app_process). Automatic
+ * fallback rules (documented, deterministic):
+ *   - t == NULL or !nx_turbo_ready(t)      -> plain "input ..." path
+ *   - fast channel dead (-110)             -> reopen once, retry, then
+ *                                             plain path
+ *   - guest-side sendevent failure (rc>0)  -> plain path
+ *   - fast-path TIMEOUT (-100)             -> NO fallback (delivery is
+ *     ambiguous; injecting the event twice is worse than dropping it)
+ * fast_used (may be NULL) reports whether the sendevent path produced
+ * the event. fast_rejected (may be NULL) is set ONLY when the guest
+ * shell returned a non-zero exit for the sendevent line - i.e. the
+ * turbo device itself is unusable (wrong path, permissions, gone).
+ * Transport failures (channel dead -110, timeout -100) do NOT set it:
+ * they say nothing about the device. The ENGINE counts consecutive
+ * fast_rejected events to disable turbo for the session; transport
+ * trouble is neutral so a busy guest or a flaky adb server can never
+ * wipe the persisted probe cache. */
+int nx_input_tap_t_serial(const char *serial, int x, int y,
+                          const NxTurboInfo *t, bool *fast_used,
+                          bool *fast_rejected);
+int nx_input_swipe_t_serial(const char *serial, int x1, int y1,
+                            int x2, int y2, int dur_ms,
+                            const NxTurboInfo *t, bool *fast_used,
+                            bool *fast_rejected);
+int nx_input_key_t_serial(const char *serial, int keycode,
+                          const NxTurboInfo *t, bool *fast_used,
+                          bool *fast_rejected);
+
+/* Macro playback over the turbo path (t may be NULL = plain). Events
+ * degrade to the plain path mid-macro if the guest device dies. */
+int nx_macro_play_t_serial(const char *serial, const char *macro_name,
+                           int repeat_count, const NxTurboInfo *t);
+
 /* Location: "adb emu geo fix" works on android emulator console only;
  * on Android-x86 we try "adb shell setprop nexus.gps <lat> <lng>" no-op
  * safe + report support level: returns 0 if a method succeeded. */
