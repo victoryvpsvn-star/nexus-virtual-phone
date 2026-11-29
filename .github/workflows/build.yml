@@ -267,18 +267,36 @@ jobs:
           name: nexus-windows
           path: dist/nexus-android-emulator-${{ github.ref_name }}-win64
 
-      - name: Package archives
+      - name: "Package archives (full portable layout - exes + launcher bats + docs)"
         run: |
           set -eu
+          V="${GITHUB_REF_NAME#v}"
+          WIN="nexus-android-emulator-${GITHUB_REF_NAME}-win64"
+          LIN="nexus-android-emulator-${GITHUB_REF_NAME}-linux"
+          # Start from the CI-built exes, then add everything the
+          # portable zip must ship (docs, bats, README, checksums) -
+          # the same layout scripts/create_dist.sh produces locally.
+          mkdir -p dist
+          mv "dist/${WIN}" "dist/.exes-win"
+          mv "dist/${LIN}" "dist/.exes-lin"
+          mkdir -p "dist/${WIN}/docs" "dist/${LIN}/docs"
+          cp dist/.exes-win/nexus.exe dist/.exes-win/NexusAndroid.exe "dist/${WIN}/"
+          cp dist/.exes-lin/nexus dist/.exes-lin/nexus-gui "dist/${LIN}/"
+          chmod +x "dist/${LIN}/nexus" "dist/${LIN}/nexus-gui"
+          # launcher scripts (Launch-GUI/Diagnose/Fix-Defender) with CRLF
+          for f in Launch-GUI Diagnose Fix-Defender; do
+            sed 's/$/\r/' "scripts/launchers/${f}.bat" > "dist/${WIN}/${f}.bat"
+          done
+          cp README.md LICENSE VERSION "dist/${WIN}/" "dist/${LIN}/"
+          cp docs/*.md "dist/${WIN}/docs/" "dist/${LIN}/docs/"
           cd dist
-          chmod +x nexus-android-emulator-*/nexus \
-                   nexus-android-emulator-*/nexus-gui \
-                   nexus-android-emulator-*/nexus_tests 2>/dev/null || true
-          zip -r "nexus-android-emulator-${GITHUB_REF_NAME}-linux.zip" \
-              "nexus-android-emulator-${GITHUB_REF_NAME}-linux"
-          zip -r "nexus-android-emulator-${GITHUB_REF_NAME}-win64.zip" \
-              "nexus-android-emulator-${GITHUB_REF_NAME}-win64"
-          sha256sum *.zip > checksums.sha256
+          ( cd "${WIN}" && find . -type f ! -name checksums.sha256 -print0 | sort -z \
+              | xargs -0 sha256sum > checksums.sha256 )
+          ( cd "${LIN}" && find . -type f ! -name checksums.sha256 -print0 | sort -z \
+              | xargs -0 sha256sum > checksums.sha256 )
+          zip -qr "${WIN}.zip" "${WIN}"
+          tar -czf "${LIN}.tar.gz" "${LIN}"
+          sha256sum "${WIN}.zip" "${LIN}.tar.gz" > checksums.sha256
           ls -l
 
       - name: Create GitHub release
@@ -288,6 +306,6 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: |
-            dist/nexus-android-emulator-*-linux.zip
+            dist/nexus-android-emulator-*-linux.tar.gz
             dist/nexus-android-emulator-*-win64.zip
             dist/checksums.sha256
