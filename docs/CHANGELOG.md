@@ -3,6 +3,49 @@
 All notable changes to this project are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.4.0] — 2026-11-29 — "Fix toàn diện"
+
+**The release that shows you WHY: real Hyper-V error text, a launcher that cannot look dead, and one-click antivirus self-service.** Includes everything from 3.3.0 (the "GUI finally opens" fix and its regression guards) - upgrade from any 3.x in place.
+
+### Fixed
+
+- **Hyper-V failures now show the real reason** (was: the useless
+  "Hyper-V VM creation failed - see 'nexus hyperv status'" dialog). The Hyper-V backend
+  already captured PowerShell's stderr; v3.4 keeps the first meaningful line of the last
+  FAILED operation (`nx_hv_last_error()`) and the engine appends it to every start-failure
+  message, so the GUI/CLI now say e.g. "Hyper-V VM creation failed: New-VM : The Hyper-V
+  Virtual Machine Management service is not running." Applies to VHDX provisioning, VM
+  creation, ISO attach and Start-VM.
+- **New VMMS pre-check**: the Hyper-V VM Management service can be STOPPED while module,
+  hypervisor and admin all look fine - the exact combination that produced the old dead-end
+  dialog. The env probe now queries `Get-Service vmms`; a stopped service fails fast with
+  "admin cmd: net start vmms". `nexus hyperv status` / the GUI Hyper-V Status button show
+  the service state too (doctor mask bit 0x80).
+
+### Changed
+
+- **Launch-GUI.bat fully redesigned** (the "bat looks dead / closing it kills the GUI"
+  complaints): the GUI is now launched DETACHED (`start ""`), so closing the console window
+  never kills the GUI; the slow recursive PowerShell `Unblock-File` scan (which could look
+  like a hang on first run) is replaced by a one-time unblock of just the two exes, skipped
+  forever afterwards via a `.unblocked` marker file; the launcher verifies the GUI process
+  is actually alive 5 s after launch and, if it died (the classic Defender kill), prints the
+  reason and opens `logs\launcher.log` automatically; every step is appended to
+  `logs\launcher.log`.
+- **Version headers realigned**: `nexus_core.h` still claimed 3.2.0 while the build said
+  3.3.0 - `nexus version`, the GUI title and CMake now all read 3.4.0 from one place.
+
+### Added
+
+- **Diagnose.bat** (dist): one-click diagnostics written to `logs\diagnose.txt` (and opened
+  in Notepad): file presence (quarantine check), `NexusAndroid.exe --version` exit code,
+  PowerShell health, Windows Defender status + the last 5 detections, and
+  `nexus hyperv status`.
+- **Fix-Defender.bat** (dist): one-click antivirus self-service. Self-elevates via UAC,
+  adds Windows Defender exclusions for the app folder + `NexusAndroid.exe` / `nexus.exe` /
+  `vmwp.exe` (unsigned MinGW builds are routinely misflagged as `Wacatac.B!ml`), lists
+  recent detections for restore, and offers to launch the GUI immediately.
+
 ## [3.3.0] — 2026-11-29 — "Mở được UI"
 
 **The "GUI finally opens everywhere" release: the v3.2 launch bug is found, reproduced, fixed and regression-tested.**

@@ -508,6 +508,33 @@ static int fail_start(NxRuntime *rt, int id, const char *msg)
     return -1;
 }
 
+#ifdef _WIN32
+/* v3.4: fail_start + the REAL Hyper-V reason. The Hyper-V backend now
+ * keeps the first PowerShell stderr line of the last failed operation
+ * (nx_hv_last_error, hyperv_backend.c); appending it turns the useless
+ * "Hyper-V VM creation failed - see 'nexus hyperv status'" into an
+ * actionable message ("... failed: New-VM : <the actual reason>"). */
+static int hv_fail_start(NxRuntime *rt, int id, const char *base)
+{
+    const char *detail = nx_hv_last_error();
+    if (detail && detail[0]) {
+        /* one line only, and trimmed to fit rt->last_error (160) */
+        char d[NEXUS_MAX_ERR];
+        size_t i = 0;
+        while (detail[i] && detail[i] != '\n' && detail[i] != '\r' &&
+               i < sizeof(d) - 1) {
+            d[i] = detail[i];
+            i++;
+        }
+        d[i] = '\0';
+        char msg[NEXUS_MAX_ERR + 64];
+        nx_snfmt(msg, (int)sizeof(msg), "%s: %s", base, d);
+        return fail_start(rt, id, msg);
+    }
+    return fail_start(rt, id, base);
+}
+#endif /* _WIN32 */
+
 /* ------------------------------------------------------------------ */
 /* Backend selection + Hyper-V helpers (v3)                            */
 /* ------------------------------------------------------------------ */
@@ -986,6 +1013,13 @@ static int start_hyperv(int id, NxRuntime *rt)
         return fail_start(rt, id,
             "Hyper-V requires Administrator - relaunch elevated "
             "(or use --backend qemu)");
+    /* v3.4: vmms down = EVERY Get-VM/New-VM call fails while module,
+     * hypervisor and admin all look fine - the exact combination that
+     * produced the old, useless "VM creation failed" dialog. */
+    if (!env.vmms_running)
+        return fail_start(rt, id,
+            "Hyper-V VM Management service (vmms) is stopped - "
+            "admin cmd: net start vmms");
 
     char sw[64] = "", veth[80] = "";
     if (nx_hv_ensure_switch(sw, (int)sizeof(sw), veth, (int)sizeof(veth))
@@ -1000,9 +1034,8 @@ static int start_hyperv(int id, NxRuntime *rt)
     if (!nx_file_exists(hp.disk_path)) {
         int prc = nx_hv_provision_disk(hp.disk_path, cfg.storage_gb);
         if (prc != NX_HV_OK)
-            return fail_start(rt, id,
-                "VHDX provisioning failed (New-VHD) - check 'nexus hyperv "
-                "status' and free disk space");
+            return hv_fail_start(rt, id,
+                "VHDX provisioning failed (New-VHD) - check free disk space");
     }
 
     char vmn[80];
@@ -1022,8 +1055,7 @@ static int start_hyperv(int id, NxRuntime *rt)
                                   cfg.width, cfg.height, cfg.profile,
                                   guid, (int)sizeof(guid));
         if (crc != NX_HV_OK)
-            return fail_start(rt, id,
-                "Hyper-V VM creation failed - see 'nexus hyperv status'");
+            return hv_fail_start(rt, id, "Hyper-V VM creation failed");
         (void)nx_hv_set_static_mac(vmn, mac);   /* best effort */
         if (guid[0]) {
             LOCK();
@@ -1060,7 +1092,7 @@ static int start_hyperv(int id, NxRuntime *rt)
             nx_path_join(iso_path, sizeof(iso_path),
                          nx_util_data_dir_raw(), iso_rel);
         if (nx_hv_attach_iso(vmn, iso_path) != NX_HV_OK)
-            return fail_start(rt, id,
+            return hv_fail_start(rt, id,
                 "failed to attach install ISO to the DVD drive");
     } else {
         int drc = nx_hv_detach_iso(vmn);
@@ -1073,8 +1105,7 @@ static int start_hyperv(int id, NxRuntime *rt)
     uint64_t vmwp = 0;
     int src = nx_hv_vm_start(vmn, &vmwp);
     if (src != NX_HV_OK)
-        return fail_start(rt, id,
-            "Hyper-V Start-VM failed - see 'nexus hyperv status'");
+        return hv_fail_start(rt, id, "Hyper-V Start-VM failed");
 
     LOCK();
     NxRuntime *rt2 = rt_find(id);

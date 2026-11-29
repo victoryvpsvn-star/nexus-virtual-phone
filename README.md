@@ -1,12 +1,12 @@
 # Nexus Android Emulator
 
-![Version](https://img.shields.io/badge/version-3.3.0-3b82f6) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555) ![Language](https://img.shields.io/badge/language-C11-7c3aed) ![License](https://img.shields.io/badge/license-MIT-green)
+![Version](https://img.shields.io/badge/version-3.4.0-3b82f6) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555) ![Language](https://img.shields.io/badge/language-C11-7c3aed) ![License](https://img.shields.io/badge/license-MIT-green)
 
 An ultra-lightweight C-based manager for real Android virtual machines — **dual-backend: Hyper-V
 native on Windows (no QEMU download) or QEMU on Linux** — built for long-running, unattended
 ("treo") workloads with a watchdog, auto-restart backoff and anti-idle keep-alive.
 
-> **Giới thiệu nhanh (Tiếng Việt):** Nexus Android Emulator 3.3.0 chạy máy ảo Android **thật** trên
+> **Giới thiệu nhanh (Tiếng Việt):** Nexus Android Emulator 3.4.0 chạy máy ảo Android **thật** trên
 > hai backend: **Hyper-V native trên Windows — không cần tải QEMU** — hoặc **QEMU trên Linux** (và
 > Windows nếu bạn muốn). Chương trình quản lý (manager) viết bằng C chỉ vài trăm KB, dùng khoảng
 > 5–10 MB RAM khi rảnh. Nexus hỗ trợ **treo máy** (chạy game/app lâu dài không cần canh): watchdog
@@ -48,7 +48,11 @@ machine type, virtio devices and a qcow2 disk), installed from a real
 interfaces or the QEMU Machine Protocol (QMP), plus the Android Debug Bridge
 ([ADB](https://developer.android.com/tools/adb)).
 
-This is version 3.3.0 — the "GUI opens everywhere" hotfix release on top of the v3.2 "Boost"
+This is version 3.4.0 — the "fix toàn diện" release: Hyper-V start failures now surface the
+REAL PowerShell error text (no more dead-end "VM creation failed" dialogs), a stopped `vmms`
+service is detected and explained, the launcher is fast/detached/verified (closing the console
+never kills the GUI), and two one-click rescue scripts ship in the zip (`Diagnose.bat`,
+`Fix-Defender.bat`). It includes all of v3.3 ("GUI opens everywhere"), v3.2 "Boost"
 (input turbo, fast screenshots, VM tuning) and the v3.2 "Boost" pass: **Game Boost**,
 **VM snapshots**, **live perf reporting** and a CI pipeline that boots a **real VM**
 (Alpine on QEMU) to integration-test every push. Version 2.0.0 was a ground-up rewrite and
@@ -196,10 +200,12 @@ This table documents the 2.0.0 rewrite (still true in 3.1.0):
    <https://www.android-x86.org/> (Android-x86 9.0+ or BlissOS; Hyper-V-aware kernels).
 6. Download the latest `nexus-android-emulator-*-win64.zip` from
    [Releases](../../releases), extract the WHOLE zip to any folder, and double-click
-   **`Launch-GUI.bat`** for the graphical manager (v3.3+: the window always opens — see
-   [FAQ](#faq) if Windows still blocks it), or run `nexus.exe` from the Administrator
-   terminal. The portable zip sets `NEXUS_PORTABLE=1`, so data is kept next to the exe.
-   Then:
+   **`Launch-GUI.bat`** for the graphical manager (v3.4: the GUI launches detached — closing
+   the launcher console never closes the app; every step is logged to `logs\launcher.log`,
+   and the launcher verifies the GUI is alive 5 s later and tells you exactly what to do if
+   an antivirus killed it), or run `NexusAndroid.exe`/`nexus.exe` directly from the
+   Administrator terminal. The portable zip sets `NEXUS_PORTABLE=1`, so data is kept next to
+   the exe. Then:
 
    ```bat
    nexus doctor
@@ -219,6 +225,18 @@ This table documents the 2.0.0 rewrite (still true in 3.1.0):
 > Prefer QEMU on Windows? It still works — install QEMU (see
 > [docs/INSTALLATION.md](docs/INSTALLATION.md)) and create instances with
 > `nexus create --backend qemu`.
+
+### Two rescue scripts (v3.4, in the zip root)
+
+- **`Diagnose.bat`** — one-click health check. Verifies the files, runs
+  `NexusAndroid.exe --version`, checks PowerShell, Windows Defender status and the last
+  Defender detections, and runs `nexus hyperv status`. Everything is written to
+  `logs\diagnose.txt` and opened in Notepad — send that file when asking for help.
+- **`Fix-Defender.bat`** — one-click antivirus self-service. Unsigned MinGW builds are
+  routinely misflagged (e.g. `Wacatac.B!ml`) and silently quarantined; this script asks for
+  UAC, adds Windows Defender exclusions for the app folder and its exes (+ Hyper-V's
+  `vmwp.exe`), lists recent detections so you can restore them, and offers to open the GUI
+  right away. Run it BEFORE anything else if the GUI/exe disappears.
 
 ### Linux (build from source, QEMU backend)
 
@@ -245,10 +263,10 @@ Full step-by-step instructions (Hyper-V enablement on Windows, WHPX/KVM for the 
 | Command | Description |
 |---|---|
 | `nexus help` | Show command help. |
-| `nexus version` | Print version (3.3.0) and build info. |
-| `nexus doctor` | Environment diagnostics: ADB, acceleration (KVM/WHPX), QEMU tools for the qemu backend and the full Hyper-V report on Windows (module, hypervisor, admin, vmconnect, switch, edition). |
+| `nexus version` | Print version (3.4.0) and build info. |
+| `nexus doctor` | Environment diagnostics: ADB, acceleration (KVM/WHPX), QEMU tools for the qemu backend and the full Hyper-V report on Windows (module, hypervisor, vmms service, admin, vmconnect, switch, edition). |
 | `nexus backend [qemu\|hyperv]` | Show the default backend for new instances, or set it (`nexus backend hyperv`). Existing instances keep their own persisted backend. |
-| `nexus hyperv status` | Deep Hyper-V environment report: module, hypervisor running, elevated token, vmconnect.exe path, virtual switch, Windows edition. |
+| `nexus hyperv status` | Deep Hyper-V environment report: module, hypervisor running, vmms service state, elevated token, vmconnect.exe path, virtual switch, Windows edition. |
 | `nexus hyperv enable` | Launch the elevated Hyper-V enablement (UAC prompt; enables the Microsoft-Hyper-V feature and sets hypervisor launch type to auto). Reboot required. |
 | `nexus hyperv cleanup` | Delete orphaned `NEXUS-*` Hyper-V VMs that no longer belong to any instance in the store (e.g. left behind by a deleted data dir). |
 | `nexus create <name> [options]` | Create an instance. Options: `--backend <auto\|qemu\|hyperv>` (default `auto`: Hyper-V on Windows, QEMU on Linux; resolved once at creation), `--adb-ip <ip>` (Hyper-V: manual guest ADB address, skips auto-discovery), `--cpu N` (1–8), `--ram MB` (512–8192), `--disk GB` (4–128, alias `--storage`), `--res WxH` / `--width W --height H`, `--dpi D`, `--android <ver>`, `--profile eco\|balanced\|performance\|treo`, `--treo` / `--no-treo`, `--headless`, `--adb` / `--no-adb`, `--keep-alive [sec]` (10–3600), `--daily-restart H` (0–23, -1 disables), `--max-restarts N` (0 = unlimited), `--install` (boot the installer ISO on first start), `--json`. Returns the new instance id. |
@@ -516,16 +534,33 @@ always built and integration-tested by CI from source — nothing is hand-compil
 
 ## FAQ
 
-**The GUI does not open (v3.2 bug) — what happened, and what do I do?**
-v3.2 shipped a real bug: the exe decided GUI-vs-CLI mode by reading `__argc` imported from
-`msvcrt.dll`, which is uninitialized data in a GUI-subsystem MinGW binary — on affected
-machines it always took the CLI branch, printed usage text and exited, so no window ever
-appeared. **v3.3 fixed it** (the command line is parsed locally; `Launch-GUI.bat` also passes
-`--gui` explicitly). If you are on v3.3 and the window still does not appear: right-click
-`NexusAndroid.exe` → Properties → tick **Unblock** (Windows tags downloaded files); add a
-Defender exclusion for the folder; or run from cmd to see the error. The launcher prints
-`logs\gui-boot.log` automatically when the exit code is non-zero — that file says exactly
-where the boot stopped.
+**The GUI does not open — what do I do?**
+Three separate causes, in order of likelihood:
+
+1. **v3.2 bug (fixed in v3.3)**: the exe read `__argc` from `msvcrt.dll` (uninitialized in a
+   GUI-subsystem MinGW binary), always took the CLI branch and exited — no window, ever.
+   v3.3+ parses the command line locally; the CI boots the exe under Wine/Xvfb on every
+   commit as a regression guard.
+2. **Antivirus quarantine (v3.4 addresses it head-on)**: unsigned MinGW builds are routinely
+   misflagged (e.g. Defender's `Wacatac.B!ml`) and the exe is silently removed or killed at
+   launch — Task Manager shows nothing. Run **`Fix-Defender.bat`** (adds exclusions + lists
+   detections for restore), or check Windows Security → Protection history → Allow. The v3.4
+   launcher detects this case: if the process is not alive 5 s after launch it says exactly
+   this and opens `logs\launcher.log`.
+3. **Mark-of-the-Web**: downloaded files are "blocked" and SmartScreen can kill them. The v3.4
+   launcher unblocks the two exes once on first run (`.unblocked` marker) — no manual step.
+
+If the window still does not appear, run **`Diagnose.bat`** and send
+`logs\diagnose.txt` + `logs\launcher.log` + `logs\gui-boot.log`.
+
+**Hyper-V instance fails to start with "Hyper-V VM creation failed"**
+v3.4 made these errors self-explanatory: the message now includes the actual PowerShell
+failure text (e.g. "New-VM : The Hyper-V Virtual Machine Management service is not
+running."), a stopped `vmms` service is detected up front with the exact fix
+(`net start vmms` from an admin terminal), and `nexus hyperv status` shows the service state.
+Common causes: vmms stopped (start it), no reboot after enabling Hyper-V (reboot),
+virtualization disabled in BIOS (enable VT-x/AMD-V), or Windows Home (Hyper-V backend is not
+available — use `nexus create --backend qemu`).
 
 **Do I still need QEMU on Windows?**
 No. New instances default to the Hyper-V backend, which uses the hypervisor built into Windows —

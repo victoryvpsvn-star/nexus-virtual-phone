@@ -188,6 +188,11 @@ int nx_hv_env_probe(NxHvEnv *out)
     return NX_HV_ERR_UNSUPPORTED;
 }
 
+const char *nx_hv_last_error(void)
+{
+    return "";
+}
+
 int nx_hv_doctor(char *report, int report_len)
 {
     if (report && report_len > 0)
@@ -639,6 +644,82 @@ static int hv_map_rc(int rc, const char *out)
     return NX_HV_ERR;
 }
 
+/* ---------------- v3.4 last-error detail ---------------------------- */
+/* The generic "Hyper-V VM creation failed" message hid the REAL reason
+ * (VMMS down, switch missing, path rejected, ...) because hv_map_rc()
+ * collapsed the captured PowerShell stderr into a bare code. This buffer
+ * keeps the first meaningful stderr line of the last FAILED operation so
+ * the engine and the GUI can show it (see nx_hv_last_error). */
+
+#define NX_HV_LAST_ERR_MAX 512
+static char s_last_err[NX_HV_LAST_ERR_MAX];
+
+/* Extract the first useful line: skip empty lines and HVRES| markers,
+ * stop at "At line:" position noise. Returns 0 when found. */
+static int hv_extract_detail(const char *out, char *line, int line_len)
+{
+    if (!out || !line || line_len <= 0) return -1;
+    line[0] = '\0';
+    const char *p = out;
+    while (p && *p) {
+        const char *eol = strchr(p, '\n');
+        size_t n = eol ? (size_t)(eol - p) : strlen(p);
+        while (n > 0 && (p[n-1] == '\r' || p[n-1] == ' ' || p[n-1] == '\t'))
+            n--;
+        if (n > 0 && strncmp(p, "HVRES|", 6) != 0) {
+            if (n >= (size_t)line_len) n = (size_t)line_len - 1;
+            memcpy(line, p, n);
+            line[n] = '\0';
+            return 0;
+        }
+        p = eol ? eol + 1 : NULL;
+    }
+    return -1;
+}
+
+/* Record why an operation failed; an empty detail CLEARS the record. */
+static void hv_set_last_error(const char *detail)
+{
+    hv_lock();
+    if (detail && detail[0])
+        nx_strlcpy(s_last_err, detail, sizeof(s_last_err));
+    else
+        s_last_err[0] = '\0';
+    hv_unlock();
+}
+
+const char *nx_hv_last_error(void)
+{
+    const char *r;
+    hv_lock();
+    r = s_last_err;
+    hv_unlock();
+    return r;
+}
+
+/* hv_map_rc + detail capture in one call: every nx_hv_* runtime function
+ * reports through this so the GUI/CLI can show the true reason. */
+static int hv_map_rc_detail(int rc, const char *out)
+{
+    int mrc = hv_map_rc(rc, out);
+    if (mrc == NX_HV_OK) {
+        hv_set_last_error("");
+        return mrc;
+    }
+    char detail[NX_HV_LAST_ERR_MAX];
+    if (rc == -100)
+        nx_snfmt(detail, (int)sizeof(detail),
+                 "powershell timed out");
+    else if (rc == -101)
+        nx_snfmt(detail, (int)sizeof(detail),
+                 "powershell.exe could not be started");
+    else if (hv_extract_detail(out, detail, (int)sizeof(detail)) != 0)
+        nx_snfmt(detail, (int)sizeof(detail),
+                 "powershell exited with code %d", rc);
+    hv_set_last_error(detail);
+    return mrc;
+}
+
 /* Escape a value into PS single quotes inside a growing script buffer. */
 static int hv_cat_lit(char *script, int cap, int *o, const char *value)
 {
@@ -683,6 +764,12 @@ static void hv_env_from_output(const char *out, NxHvEnv *e)
         e->is_admin = (strcmp(val, "True") == 0);
     if (hv_out_find(out, "HVRES|SWITCH|", val, (int)sizeof(val)) == 0)
         e->switch_present = (strcmp(val, "True") == 0);
+    /* v3.4: the VM Management service can be stopped even when the
+     * module + hypervisor + admin are all fine (e.g. service set to
+     * Manual, or crashed) - then EVERY Get-VM/New-VM call fails and the
+     * old code reported a useless generic "creation failed". */
+    if (hv_out_find(out, "HVRES|VMMS|", val, (int)sizeof(val)) == 0)
+        e->vmms_running = (strcmp(val, "True") == 0);
     if (hv_out_find(out, "HVRES|EDITION|", val, (int)sizeof(val)) == 0)
         e->is_windows_home = (strstr(val, "Home") != NULL);
     if (hv_out_find(out, "HVRES|VMCONNECT|", val, (int)sizeof(val)) == 0 &&
@@ -760,7 +847,9 @@ int nx_hv_env_probe(NxHvEnv *out)
         "$vc=Get-Command vmconnect.exe;"
         "'HVRES|VMCONNECT|'+$(if($vc){$vc.Source}else{''});"
         "$sw=Get-VMSwitch|Select-Object -First 1;"
-        "'HVRES|SWITCH|'+[string][bool]$sw";
+        "'HVRES|SWITCH|'+[string][bool]$sw;"
+        "$vmms=Get-Service vmms -ErrorAction SilentlyContinue;"
+        "'HVRES|VMMS|'+[string]($vmms -and $vmms.Status -eq 'Running')";
 
     char outbuf[HV_PS_OUT_MAX];
     int rc = hv_ps(script, outbuf, (int)sizeof(outbuf), 20000);
@@ -803,6 +892,7 @@ int nx_hv_doctor(char *report, int report_len)
     if (e.vmconnect[0])     mask |= 0x08;
     if (e.switch_present)   mask |= 0x10;
     if (!e.is_windows_home) mask |= 0x20;
+    if (e.vmms_running)     mask |= 0x80;
 
     char b[1024];
     nx_snfmt(b, (int)sizeof(b),
@@ -810,6 +900,7 @@ int nx_hv_doctor(char *report, int report_len)
              "  [%s] powershell      : %s%s%s\r\n"
              "  [%s] Hyper-V module  : %s\r\n"
              "  [%s] hypervisor      : %s\r\n"
+             "  [%s] vmms service    : %s\r\n"
              "  [%s] administrator   : %s%s%s\r\n"
              "  [%s] vmconnect       : %s\r\n"
              "  [%s] virtual switch  : %s\r\n"
@@ -822,6 +913,9 @@ int nx_hv_doctor(char *report, int report_len)
              e.module_present ? "present" : "missing (run: nexus hyperv enable)",
              (mask & 0x02) ? "OK " : "X  ",
              e.hypervisor_present ? "running" : "not running (enable in BIOS + feature)",
+             (mask & 0x80) ? "OK " : "X  ",
+             e.vmms_running ? "running"
+                            : "STOPPED (admin cmd: net start vmms)",
              (mask & 0x04) ? "OK " : "X  ",
              e.is_admin ? "elevated" : "NOT elevated (run terminal as Administrator)",
              "", "",
@@ -858,7 +952,7 @@ int nx_hv_enable(char *out, int out_len)
 
     char outbuf[HV_PS_OUT_MAX];
     int rc = hv_ps(script, outbuf, (int)sizeof(outbuf), 20000);
-    int mrc = hv_map_rc(rc, outbuf);
+    int mrc = hv_map_rc_detail(rc, outbuf);
     if (out && out_len > 0) {
         if (mrc == NX_HV_OK)
             nx_snfmt(out, out_len,
@@ -924,7 +1018,7 @@ int nx_hv_ensure_switch(char *switch_out, int switch_len,
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 30000);
     if (rc != 0)
-        return hv_map_rc(rc, out);
+        return hv_map_rc_detail(rc, out);
 
     char sw[64] = "", ve[80] = "";
     /* HVRES|SW|<switch>|<veth> - parse manually (two fields) */
@@ -1108,7 +1202,7 @@ int nx_hv_vm_exists(const char *vm_name)
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 15000);
     if (rc != 0)
-        return (hv_map_rc(rc, out) == NX_HV_ERR_NOTFOUND) ? 0 : -1;
+        return (hv_map_rc_detail(rc, out) == NX_HV_ERR_NOTFOUND) ? 0 : -1;
     return strstr(out, "HVRES|OK|exists") ? 1 : 0;
 }
 
@@ -1135,7 +1229,7 @@ int nx_hv_provision_disk(const char *vhdx_path, int storage_gb)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 60000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 int nx_hv_vm_create(const char *vm_name, const char *vhdx_path,
@@ -1178,7 +1272,7 @@ int nx_hv_vm_create(const char *vm_name, const char *vhdx_path,
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 45000);
-    int mrc = hv_map_rc(rc, out);
+    int mrc = hv_map_rc_detail(rc, out);
     if (mrc != NX_HV_OK)
         return mrc;
 
@@ -1307,7 +1401,7 @@ int nx_hv_vm_tune(const char *vm_name, int cpu, int ram_mb,
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 30000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 int nx_hv_set_static_mac(const char *vm_name, const char *mac)
@@ -1329,7 +1423,7 @@ int nx_hv_set_static_mac(const char *vm_name, const char *mac)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 20000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 /* ---------------- lifecycle ----------------------------------------- */
@@ -1358,7 +1452,7 @@ int nx_hv_vmwp_pid(const char *vm_name, uint64_t *pid_out)
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 15000);
     if (rc != 0)
-        return hv_map_rc(rc, out);
+        return hv_map_rc_detail(rc, out);
 
     char val[64];
     if (hv_out_find(out, "HVRES|PID|", val, (int)sizeof(val)) == 0) {
@@ -1367,7 +1461,7 @@ int nx_hv_vmwp_pid(const char *vm_name, uint64_t *pid_out)
     }
     if (strstr(out, "HVRES|NOPID"))
         return NX_HV_ERR_NOTFOUND;          /* VM up, pid not resolvable */
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 int nx_hv_vm_start(const char *vm_name, uint64_t *vmwp_pid_out)
@@ -1390,7 +1484,7 @@ int nx_hv_vm_start(const char *vm_name, uint64_t *vmwp_pid_out)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 30000);
-    int mrc = hv_map_rc(rc, out);
+    int mrc = hv_map_rc_detail(rc, out);
     if (mrc != NX_HV_OK)
         return mrc;
 
@@ -1426,7 +1520,7 @@ int nx_hv_vm_stop(const char *vm_name, int timeout_s)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 15000);
-    int mrc = hv_map_rc(rc, out);
+    int mrc = hv_map_rc_detail(rc, out);
     if (mrc == NX_HV_ERR_NOTFOUND)
         return NX_HV_OK;                    /* already gone */
     if (mrc != NX_HV_OK)
@@ -1464,7 +1558,7 @@ int nx_hv_vm_force_off(const char *vm_name)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 20000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 static int hv_simple_cmd(const char *vm_name, const char *ps_cmd,
@@ -1489,7 +1583,7 @@ static int hv_simple_cmd(const char *vm_name, const char *ps_cmd,
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 30000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 int nx_hv_vm_pause(const char *vm_name)
@@ -1546,7 +1640,7 @@ int nx_hv_attach_iso(const char *vm_name, const char *iso_path)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 20000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 int nx_hv_detach_iso(const char *vm_name)
@@ -1572,7 +1666,7 @@ int nx_hv_detach_iso(const char *vm_name)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 20000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 /* ---- v3.2 snapshots (Checkpoints) -----------------------------------
@@ -1618,7 +1712,7 @@ int nx_hv_snap_save(const char *vm_name, const char *tag)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 60000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 int nx_hv_snap_restore(const char *vm_name, const char *tag)
@@ -1646,7 +1740,7 @@ int nx_hv_snap_restore(const char *vm_name, const char *tag)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 120000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 int nx_hv_snap_delete(const char *vm_name, const char *tag)
@@ -1672,7 +1766,7 @@ int nx_hv_snap_delete(const char *vm_name, const char *tag)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 60000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 int nx_hv_snap_list(const char *vm_name, char *out, int out_len)
@@ -1739,7 +1833,7 @@ int nx_hv_vm_delete(const char *vm_name, bool force)
 
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 30000);
-    return hv_map_rc(rc, out);
+    return hv_map_rc_detail(rc, out);
 }
 
 /* ---------------- guest IP discovery -------------------------------- */
@@ -1882,7 +1976,7 @@ int nx_hv_guest_ip(const char *mac, const char *veth_alias, int adb_port,
     char out[HV_PS_OUT_MAX];
     int rc = hv_ps(script, out, (int)sizeof(out), 20000);
     if (rc != 0)
-        return hv_map_rc(rc, out);
+        return hv_map_rc_detail(rc, out);
 
     char val[128];
     if (hv_out_find(out, "HVRES|IP|", val, (int)sizeof(val)) == 0 &&

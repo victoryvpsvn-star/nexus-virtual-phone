@@ -103,12 +103,18 @@ int nx_hv_subnet_range(const char *cidr, uint32_t *net_ip,
 typedef struct {
     bool module_present;             /* Get-VM cmdlet importable          */
     bool hypervisor_present;         /* Win32_ComputerSystem.HypervisorPresent */
+    bool vmms_running;               /* v3.4: Hyper-V VM Management svc   */
     bool is_admin;                   /* current token is elevated         */
     bool switch_present;             /* at least one VMSwitch exists      */
     bool is_windows_home;            /* edition contains "Home"           */
     char vmconnect[NEXUS_MAX_PATH];  /* resolved vmconnect.exe, "" if n/a */
     char ps_version[24];             /* PSVersion e.g. "5.1.19041.1"      */
 } NxHvEnv;
+
+/* v3.4: human-readable detail of the LAST failed PowerShell operation
+ * (first meaningful stderr line, e.g. "New-VM : <reason>"). Returns ""
+ * when the last operation succeeded or on non-Windows. Thread-safe. */
+const char *nx_hv_last_error(void);
 
 /* Probe the environment (powershell + file checks), cache it in-process
  * for HV_ENV_CACHE_MS. Always fills something (all-false on Linux).
@@ -119,7 +125,7 @@ int nx_hv_env_probe(NxHvEnv *out);
 /* Human-readable multi-line report of the Hyper-V environment (used by
  * `nexus hyperv status` and folded into `nexus doctor` on Windows).
  * mask bits: 0x1 module, 0x2 hypervisor, 0x4 admin, 0x8 vmconnect,
- * 0x10 switch, 0x20 edition-ok, 0x40 powershell. */
+ * 0x10 switch, 0x20 edition-ok, 0x40 powershell, 0x80 vmms-running. */
 int nx_hv_doctor(char *report, int report_len);
 
 /* Launch the elevated enablement (UAC): enables the Microsoft-Hyper-V

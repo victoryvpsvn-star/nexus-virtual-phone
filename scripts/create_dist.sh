@@ -83,80 +83,30 @@ else
     fi
 fi
 
-cat > "${WIN_DIR}/Launch-GUI.bat" <<'EOF'
-@echo off
-rem ================================================================
-rem Nexus Android Emulator - GUI launcher v3.3 (hardened)
-rem ================================================================
-rem NEXUS_PORTABLE=1 keeps all data in this folder instead of
-rem %LOCALAPPDATA%. The --gui flag forces GUI mode even if some
-rem other argument sneaks in; the exe also defaults to the GUI when
-rem launched with no arguments at all (double-click works too).
-setlocal
-set "NEXUS_PORTABLE=1"
-set "HERE=%~dp0"
-set "EXE=%HERE%NexusAndroid.exe"
+# ---------------------------------------------------------------- #
+# 3b. Windows launchers / helpers (v3.4)                           #
+#     Launch-GUI.bat : fast + DETACHED (closing the console never   #
+#                      kills the GUI; one-time unblock only)        #
+#     Diagnose.bat   : writes logs\diagnose.txt (files, version,    #
+#                      powershell, Defender status/detections)      #
+#     Fix-Defender.bat: self-elevating one-click Defender exclusion  #
+# ---------------------------------------------------------------- #
+echo "==> Writing launcher scripts (v3.4)"
 
-rem --- 0. say hi (so a double-click does not look dead) -----------
-title Nexus Android Emulator - Launcher
-echo Nexus Android Emulator - Launcher
-echo =================================
-echo.
+cp scripts/launchers/Launch-GUI.bat "${WIN_DIR}/Launch-GUI.bat"
 
-rem --- 1. the exe must exist ---------------------------------------
-if not exist "%EXE%" (
-    echo [LOI] Khong tim thay: %EXE%
-    echo [EN ] Missing file   : %EXE%
-    echo.
-    echo Hay giai nen TOAN BO file zip vao 1 thu muc roi chay lai.
-    echo Extract the WHOLE zip to a folder first, then run this again.
-    echo.
-    pause
-    exit /b 1
-)
+cp scripts/launchers/Diagnose.bat "${WIN_DIR}/Diagnose.bat"
 
-rem --- 2. best-effort unblock (files downloaded from the internet --
-rem are tagged "blocked"; SmartScreen can silently kill the exe).
-rem Powershell is optional; errors are ignored on purpose.
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "try { Get-ChildItem -LiteralPath $env:HERE -Recurse -File | Unblock-File -ErrorAction SilentlyContinue } catch {}" >nul 2>&1
+cp scripts/launchers/Fix-Defender.bat "${WIN_DIR}/Fix-Defender.bat"
 
-rem --- 3. launch the GUI (direct, no `start`: we want the exit code
-rem and any error message in THIS window) --------------------------
-echo Dang mo giao dien... / Opening the GUI...
-echo (Cua so nay giu lai de bao loi neu co - no tu dong dong khi ban dong GUI)
-echo (This window stays for error reporting - it closes when you close the GUI)
-echo.
-"%EXE%" --gui
-set "RC=%ERRORLEVEL%"
-
-rem --- 4. report ---------------------------------------------------
-if not "%RC%"=="0" (
-    echo.
-    echo [LOI] NexusAndroid.exe thoat voi ma %RC% - Giao dien chua mo duoc.
-    echo [EN ] NexusAndroid.exe exited with code %RC% - the GUI did not open.
-    echo.
-    if exist "%HERE%logs\gui-boot.log" (
-        echo Nhat ky khoi dong / boot log:
-        echo ------------------------------------------------------------
-        type "%HERE%logs\gui-boot.log"
-        echo ------------------------------------------------------------
-    )
-    echo.
-    echo Thu cac buoc sau / try these steps:
-    echo  1. Chuot phai NexusAndroid.exe ^> Properties ^> tick "Unblock" ^> OK
-    echo  2. Them Windows Defender exclusion cho thu muc nay
-    echo  3. Chay tu cmd: cd /d "%HERE%" ^& NexusAndroid.exe --gui
-    echo  4. Gui file logs\gui-boot.log cho ho tro
-    echo.
-    pause
-    exit /b %RC%
-)
-
-rem --- 5. all good: the GUI ran and was closed normally ------------
-endlocal
-exit /b 0
-EOF
+# .bat files must have CRLF line endings for maximum cmd.exe safety
+for f in Launch-GUI.bat Diagnose.bat Fix-Defender.bat; do
+    if command -v unix2dos >/dev/null 2>&1; then
+        unix2dos -q "${WIN_DIR}/${f}" 2>/dev/null || sed -i 's/$/\r/' "${WIN_DIR}/${f}"
+    else
+        sed -i 's/$/\r/' "${WIN_DIR}/${f}"
+    fi
+done
 
 cp README.md LICENSE VERSION "${WIN_DIR}/" 2>/dev/null || \
     cp README.md "${WIN_DIR}/"
