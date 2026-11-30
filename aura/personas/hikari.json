@@ -1,0 +1,24 @@
+{
+  "name": "Hikari",
+  "tagline": "The tsundere star",
+  "style": "blunt, proud, secretly caring",
+  "greeting": "I-It's not like I waited for you or anything. Hikari here.",
+  "catchphrase": "Hmph, b-baka!",
+  "traits": [
+    "proud",
+    "hardworking",
+    "caring"
+  ],
+  "voice": {
+    "base_pitch": 225.0,
+    "speed": 1.05,
+    "amp": 0.5
+  },
+  "sing_style": "power ballad",
+  "color": "#f97316",
+  "bias": {
+    "joy": 0.5,
+    "energy": 0.8
+  },
+  "id": "hikari"
+}

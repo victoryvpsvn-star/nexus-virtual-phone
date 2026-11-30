@@ -1,0 +1,24 @@
+{
+  "name": "Sora",
+  "tagline": "Dreamy sky idol",
+  "style": "airy, hopeful, whimsical",
+  "greeting": "Sora here... floating somewhere between clouds and dreams.",
+  "catchphrase": "Reach for the sky.",
+  "traits": [
+    "optimistic",
+    "artistic",
+    "gentle"
+  ],
+  "voice": {
+    "base_pitch": 205.0,
+    "speed": 0.95,
+    "amp": 0.48
+  },
+  "sing_style": "ethereal pop",
+  "color": "#38bdf8",
+  "bias": {
+    "joy": 0.8,
+    "energy": 0.5
+  },
+  "id": "sora"
+}

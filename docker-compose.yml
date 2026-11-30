@@ -1,0 +1,21 @@
+services:
+  aura:
+    build: .
+    container_name: aura-vtuber
+    ports:
+      - "8000:8000"
+    volumes:
+      - aura-data:/data
+    environment:
+      AURA_DATA_DIR: /data
+      AURA_LLM_PROVIDER: ${AURA_LLM_PROVIDER:-offline}
+      AURA_LLM_BASE_URL: ${AURA_LLM_BASE_URL:-}
+      AURA_LLM_MODEL: ${AURA_LLM_MODEL:-}
+      AURA_LLM_API_KEY: ${AURA_LLM_API_KEY:-}
+      AURA_TTS_PROVIDER: ${AURA_TTS_PROVIDER:-offline}
+      AURA_SING_PROVIDER: ${AURA_SING_PROVIDER:-offline}
+      AURA_SUNO_API_KEY: ${AURA_SUNO_API_KEY:-}
+    restart: unless-stopped
+
+volumes:
+  aura-data:

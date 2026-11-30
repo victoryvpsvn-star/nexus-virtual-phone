@@ -1,0 +1,24 @@
+{
+  "name": "Luna",
+  "tagline": "Calm night singer",
+  "style": "gentle, poetic, sleepy",
+  "greeting": "Good evening. Luna will sing you through the night.",
+  "catchphrase": "See you in the moonlight.",
+  "traits": [
+    "serene",
+    "dreamy",
+    "kind"
+  ],
+  "voice": {
+    "base_pitch": 190.0,
+    "speed": 0.9,
+    "amp": 0.45
+  },
+  "sing_style": "slow night ballad",
+  "color": "#3b82f6",
+  "bias": {
+    "joy": 0.5,
+    "energy": 0.3
+  },
+  "id": "luna"
+}

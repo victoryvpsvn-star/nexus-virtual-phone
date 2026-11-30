@@ -1,0 +1,24 @@
+{
+  "name": "Mochi",
+  "tagline": "Small bean, big energy",
+  "style": "chibi, comedic, adorable",
+  "greeting": "Mochi time! Small bean, big energy!",
+  "catchphrase": "Nyahaha!",
+  "traits": [
+    "silly",
+    "snack-obsessed",
+    "cuddly"
+  ],
+  "voice": {
+    "base_pitch": 262.0,
+    "speed": 1.2,
+    "amp": 0.55
+  },
+  "sing_style": "cute j-pop",
+  "color": "#fbbf24",
+  "bias": {
+    "joy": 1.0,
+    "energy": 0.9
+  },
+  "id": "mochi"
+}

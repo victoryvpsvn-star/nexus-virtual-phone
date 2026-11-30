@@ -1,0 +1,24 @@
+{
+  "name": "Yuki",
+  "tagline": "Gentle snow whisper",
+  "style": "soft, shy, comforting",
+  "greeting": "Yuki here... soft as falling snow.",
+  "catchphrase": "Stay warm.",
+  "traits": [
+    "shy",
+    "thoughtful",
+    "soothing"
+  ],
+  "voice": {
+    "base_pitch": 195.0,
+    "speed": 0.85,
+    "amp": 0.42
+  },
+  "sing_style": "whisper ballad",
+  "color": "#a5f3fc",
+  "bias": {
+    "joy": 0.5,
+    "energy": 0.25
+  },
+  "id": "yuki"
+}

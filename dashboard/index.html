@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AURA - AI VTuber Platform</title>
+  <link rel="icon" href="assets/img/logo.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Orbitron:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="assets/css/aura.css" />
+</head>
+<body>
+  <canvas id="bg-canvas"></canvas>
+
+  <div class="app">
+    <aside class="sidebar">
+      <div class="logo">
+        <img src="assets/img/logo.svg" alt="AURA logo" />
+        <div class="logo-text">
+          <strong>AURA</strong>
+          <span data-i18n="tagline">AI VTuber platform</span>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-view="live">
+          <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 14a4 4 0 1 1 0-8 4 4 0 0 1 0 8z"/></svg>
+          <span data-i18n="nav.live">Live</span>
+        </button>
+        <button class="nav-btn" data-view="studio">
+          <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12z"/></svg>
+          <span data-i18n="nav.studio">Studio</span>
+        </button>
+        <button class="nav-btn" data-view="crew">
+          <svg viewBox="0 0 24 24"><path d="M16 11a3 3 0 1 0-3-3 3 3 0 0 0 3 3zm-8 0a3 3 0 1 0-3-3 3 3 0 0 0 3 3zm0 2c-2.3 0-7 1.2-7 3.5V19h14v-2.5C15 14.2 10.3 13 8 13zm8 0c-.3 0-.7 0-1.1.1a4.2 4.2 0 0 1 2.1 3.4V19h6v-2.5c0-2.3-4.7-3.5-7-3.5z"/></svg>
+          <span data-i18n="nav.crew">Crew</span>
+        </button>
+        <button class="nav-btn" data-view="memory">
+          <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9 1 1 0 0 0-1-1h-8V4a1 1 0 0 0-1-1z"/><path d="M11 2a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1 8 8 0 0 0-8-8z" opacity=".5"/></svg>
+          <span data-i18n="nav.memory">Memory</span>
+        </button>
+        <button class="nav-btn" data-view="settings">
+          <svg viewBox="0 0 24 24"><path d="M19.4 13a7.6 7.6 0 0 0 0-2l2-1.6a.6.6 0 0 0 .1-.8l-1.9-3.2a.6.6 0 0 0-.7-.3l-2.4 1a7.7 7.7 0 0 0-1.7-1l-.4-2.5a.6.6 0 0 0-.6-.5h-3.7a.6.6 0 0 0-.6.5l-.4 2.5a7.7 7.7 0 0 0-1.7 1l-2.4-1a.6.6 0 0 0-.7.3L2.4 8.6a.6.6 0 0 0 .1.8L4.6 11a7.6 7.6 0 0 0 0 2l-2 1.6a.6.6 0 0 0-.1.8l1.9 3.2a.6.6 0 0 0 .7.3l2.4-1a7.7 7.7 0 0 0 1.7 1l.4 2.5a.6.6 0 0 0 .6.5h3.7a.6.6 0 0 0 .6-.5l.4-2.5a7.7 7.7 0 0 0 1.7-1l2.4 1a.6.6 0 0 0 .7-.3l1.9-3.2a.6.6 0 0 0-.1-.8zM12 15.5A3.5 3.5 0 1 1 15.5 12 3.5 3.5 0 0 1 12 15.5z"/></svg>
+          <span data-i18n="nav.settings">Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <span id="ws-status" class="status-dot offline" title="websocket"></span>
+        <span class="version">v1.0.0 · MIT</span>
+        <a href="https://github.com/victoryvpsvn-star/terax-ai" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <h1 id="view-title" data-i18n="title.live">Live Show</h1>
+        <div class="topbar-controls">
+          <label class="persona-label" for="persona-select">
+            <span data-i18n="persona">Model</span>
+            <select id="persona-select"></select>
+          </label>
+          <button id="lang-btn" class="chip-btn" title="toggle language">VI</button>
+        </div>
+      </header>
+
+      <!-- LIVE -->
+      <section id="view-live" class="view active">
+        <div class="live-grid">
+          <div class="card stage-card">
+            <div class="stage-wrap">
+              <canvas id="stage-canvas" width="420" height="420"></canvas>
+              <img id="stage-portrait" src="assets/img/aura-portrait.png" alt="AURA portrait" />
+            </div>
+            <div class="stage-chips">
+              <span class="chip" id="emotion-chip" data-i18n="chip.emotion">emotion: idle</span>
+              <span class="chip" id="tts-chip" data-i18n="chip.voice">voice: ready</span>
+            </div>
+          </div>
+
+          <div class="card chat-card">
+            <div id="chat-feed" class="chat-feed"></div>
+            <div id="trace-strip" class="trace-strip" data-i18n="trace.empty">agent trace will appear here</div>
+            <form id="chat-form" class="chat-form" autocomplete="off">
+              <input id="chat-input" data-i18n-ph="chat.placeholder" placeholder="Say something to AURA..." maxlength="500" />
+              <button type="submit" class="btn primary" data-i18n="chat.send">Send</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- STUDIO -->
+      <section id="view-studio" class="view">
+        <div class="studio-grid">
+          <div class="card">
+            <h2 data-i18n="studio.compose">Compose a song</h2>
+            <label class="field">
+              <span data-i18n="studio.theme">Theme</span>
+              <input id="sing-theme" data-i18n-ph="studio.themePh" placeholder="neon city nights" maxlength="120" />
+            </label>
+            <label class="field">
+              <span data-i18n="studio.lyrics">Lyrics (optional - leave empty and the Lyrics agent writes them)</span>
+              <textarea id="sing-lyrics" rows="6" data-i18n-ph="studio.lyricsPh" placeholder="Write your own lyrics, one line per verse..."></textarea>
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span data-i18n="studio.mood">Mood</span>
+                <select id="sing-mood">
+                  <option value="happy">happy</option>
+                  <option value="calm">calm</option>
+                  <option value="sad">sad</option>
+                  <option value="epic">epic</option>
+                </select>
+              </label>
+              <label class="field grow">
+                <span><span data-i18n="studio.tempo">Tempo</span>: <b id="tempo-value">120</b> bpm</span>
+                <input id="sing-tempo" type="range" min="60" max="200" value="120" />
+              </label>
+            </div>
+            <button id="sing-btn" class="btn primary wide" data-i18n="studio.perform">Perform</button>
+            <div id="pipeline" class="pipeline">
+              <span class="p-step" data-step="write_lyrics">Lyrics</span>
+              <span class="p-arrow">-></span>
+              <span class="p-step" data-step="compose">Composer</span>
+              <span class="p-arrow">-></span>
+              <span class="p-step" data-step="sing">Singer</span>
+              <span class="p-arrow">-></span>
+              <span class="p-step" data-step="review">Reviewer</span>
+            </div>
+            <div id="sing-meta" class="muted"></div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="studio.stage">Stage</h2>
+            <img class="singing-img" src="assets/img/aura-singing.png" alt="AURA singing" />
+            <audio id="sing-audio" controls></audio>
+            <a id="sing-download" class="btn ghost" download="aura-song.wav" data-i18n="studio.download">Download WAV</a>
+          </div>
+        </div>
+      </section>
+
+      <!-- CREW -->
+      <section id="view-crew" class="view">
+        <div class="crew-head">
+          <div id="crew-stats" class="muted" data-i18n="crew.stats">loading crew...</div>
+        </div>
+        <div id="crew-grid" class="crew-grid"></div>
+      </section>
+
+      <!-- MEMORY -->
+      <section id="view-memory" class="view">
+        <div class="memory-grid">
+          <div class="card">
+            <h2 data-i18n="memory.teach">Teach a fact</h2>
+            <label class="field">
+              <span data-i18n="memory.key">Key</span>
+              <input id="mem-key" data-i18n-ph="memory.keyPh" placeholder="favorite-color" />
+            </label>
+            <label class="field">
+              <span data-i18n="memory.value">Value</span>
+              <input id="mem-value" data-i18n-ph="memory.valuePh" placeholder="neon violet" />
+            </label>
+            <button id="mem-add" class="btn primary" data-i18n="memory.remember">Remember</button>
+          </div>
+          <div class="card">
+            <h2 data-i18n="memory.longTerm">Long-term memory</h2>
+            <div id="memory-stats" class="muted"></div>
+            <div id="memory-list" class="memory-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section id="view-settings" class="view">
+        <div class="settings-grid">
+          <div class="card">
+            <h2 data-i18n="settings.providers">Providers</h2>
+            <label class="field">
+              <span data-i18n="settings.llm">LLM provider</span>
+              <select id="cfg-llm">
+                <option value="offline">offline (built-in persona engine)</option>
+                <option value="openai">openai-compatible (OpenAI, Ollama, LM Studio...)</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="settings.baseUrl">Base URL</span><input id="cfg-base" placeholder="https://api.openai.com/v1" /></label>
+            <label class="field"><span data-i18n="settings.model">Model</span><input id="cfg-model" placeholder="gpt-4o-mini" /></label>
+            <label class="field"><span data-i18n="settings.key">API key (runtime only, never stored)</span><input id="cfg-key" type="password" placeholder="sk-..." /></label>
+            <label class="field">
+              <span data-i18n="settings.tts">Voice (TTS)</span>
+              <select id="cfg-tts">
+                <option value="offline">offline animalese synth</option>
+                <option value="edge">edge-tts neural voices (needs internet + edge-tts pkg)</option>
+              </select>
+            </label>
+            <button id="cfg-save" class="btn primary" data-i18n="settings.apply">Apply</button>
+            <p class="muted" data-i18n="settings.note">Settings apply to the running server instantly. To persist them, copy .env.example to .env and restart.</p>
+          </div>
+          <div class="card">
+            <h2 data-i18n="settings.about">About AURA</h2>
+            <p data-i18n="settings.aboutText">AURA is an open-source AI VTuber platform: 12 persona models, a 20-agent crew that auto-assigns every task, offline speech and singing, and a holographic dashboard.</p>
+            <ul class="about-list">
+              <li data-i18n="settings.a1">20 agents: plan, chat, feel, remember, compose, sing, animate, review...</li>
+              <li data-i18n="settings.a2">12 persona models with unique voices and styles</li>
+              <li data-i18n="settings.a3">Offline-first: zero API keys required to run the demo</li>
+              <li data-i18n="settings.a4">MIT licensed</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+
+  <script src="assets/js/avatar.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

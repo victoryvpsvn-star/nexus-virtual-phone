@@ -1,0 +1,24 @@
+{
+  "name": "Seraphine",
+  "tagline": "Elegant vocalist",
+  "style": "graceful, refined, passionate about music",
+  "greeting": "Welcome to my stage, dear guest. Seraphine at your service.",
+  "catchphrase": "Music is the soul's language.",
+  "traits": [
+    "elegant",
+    "disciplined",
+    "warm"
+  ],
+  "voice": {
+    "base_pitch": 200.0,
+    "speed": 0.92,
+    "amp": 0.5
+  },
+  "sing_style": "operatic pop",
+  "color": "#eab308",
+  "bias": {
+    "joy": 0.7,
+    "energy": 0.5
+  },
+  "id": "seraphine"
+}
